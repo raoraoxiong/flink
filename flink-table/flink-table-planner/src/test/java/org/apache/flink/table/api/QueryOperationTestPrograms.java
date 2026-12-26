@@ -23,6 +23,7 @@ import org.apache.flink.table.api.config.ExecutionConfigOptions;
 import org.apache.flink.table.api.config.ExecutionConfigOptions.AsyncOutputMode;
 import org.apache.flink.table.functions.ScalarFunction;
 import org.apache.flink.table.operations.QueryOperation;
+import org.apache.flink.table.operations.WindowTableFunctionQueryOperation;
 import org.apache.flink.table.planner.factories.TestValuesModelFactory;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionTestUtils.ChainedReceivingFunction;
 import org.apache.flink.table.planner.plan.nodes.exec.stream.ProcessTableFunctionTestUtils.ChainedSendingFunction;
@@ -39,11 +40,13 @@ import org.apache.flink.types.Row;
 import org.apache.flink.types.RowKind;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 import static org.apache.flink.table.api.Expressions.$;
@@ -393,8 +396,339 @@ public class QueryOperationTestPrograms {
                                     + ") $$T_PROJECT")
                     .build();
 
+    static final TableTestProgram WINDOW_TVF_TUMBLE_QUERY_OPERATION =
+            TableTestProgram.of(
+                            "window-tvf-tumble-query-operation",
+                            "verifies sql serialization of a programmatic window TVF operation")
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("s")
+                                    .addSchema(
+                                            "a bigint",
+                                            "b string",
+                                            "ts TIMESTAMP(3)",
+                                            "WATERMARK FOR ts AS ts - INTERVAL '1' SECOND")
+                                    .producedValues(
+                                            Row.of(2L, "apple", localOfSeconds(0)),
+                                            Row.of(3L, "apple", localOfSeconds(4)),
+                                            Row.of(1L, "apple", localOfSeconds(7)))
+                                    .build())
+                    .setupTableSink(
+                            SinkTestStep.newBuilder("sink")
+                                    .addSchema(
+                                            "w_start TIMESTAMP(3)",
+                                            "w_end TIMESTAMP(3)",
+                                            "a_sum bigint")
+                                    .consumedValues(
+                                            Row.of(localOfSeconds(0), localOfSeconds(5), 5L),
+                                            Row.of(localOfSeconds(5), localOfSeconds(10), 1L))
+                                    .build())
+                    .runTableApi(
+                            env ->
+                                    env.createTable(
+                                                    env.getOperationTreeBuilder()
+                                                            .windowTableFunction(
+                                                                    WindowTableFunctionQueryOperation
+                                                                            .WindowKind.TUMBLE,
+                                                                    $("ts"),
+                                                                    List.of(lit(5).seconds()),
+                                                                    env.from("s")
+                                                                            .getQueryOperation()))
+                                            .groupBy($("window_start"), $("window_end"))
+                                            .select(
+                                                    $("window_start"),
+                                                    $("window_end"),
+                                                    $("a").sum()),
+                            "sink")
+                    .runSql(
+                            "SELECT `$$T_PROJECT`.`window_start`, `$$T_PROJECT`.`window_end`, "
+                                    + "`$$T_PROJECT`.`EXPR$0` FROM (\n"
+                                    + "    SELECT `$$T_AGG`.`window_start`, `$$T_AGG`.`window_end`, "
+                                    + "(SUM(`$$T_AGG`.`a`)) AS `EXPR$0` FROM (\n"
+                                    + "        SELECT `$$T_WIN`.`a`, `$$T_WIN`.`b`, `$$T_WIN`.`ts`, "
+                                    + "`$$T_WIN`.`window_start`, `$$T_WIN`.`window_end`, "
+                                    + "`$$T_WIN`.`window_time` FROM TABLE(\n"
+                                    + "            TUMBLE((\n"
+                                    + "                SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b`, "
+                                    + "`$$T_SOURCE`.`ts` FROM `default_catalog`.`default_database`.`s` $$T_SOURCE\n"
+                                    + "            ), DESCRIPTOR(`ts`), INTERVAL '0 00:00:05.000' DAY(2) TO SECOND(3))\n"
+                                    + "        ) $$T_WIN\n"
+                                    + "    ) $$T_AGG\n"
+                                    + "    GROUP BY `$$T_AGG`.`window_start`, `$$T_AGG`.`window_end`\n"
+                                    + ") $$T_PROJECT")
+                    .build();
+
+    static final TableTestProgram WINDOW_TVF_HOP_QUERY_OPERATION =
+            TableTestProgram.of(
+                            "window-tvf-hop-query-operation",
+                            "verifies sql serialization of a programmatic HOP window TVF operation")
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("s")
+                                    .addSchema(
+                                            "a bigint",
+                                            "b string",
+                                            "ts TIMESTAMP(3)",
+                                            "WATERMARK FOR ts AS ts - INTERVAL '1' SECOND")
+                                    .producedValues(
+                                            Row.of(2L, "apple", localOfSeconds(0)),
+                                            Row.of(3L, "apple", localOfSeconds(4)),
+                                            Row.of(1L, "apple", localOfSeconds(7)))
+                                    .build())
+                    .setupTableSink(
+                            SinkTestStep.newBuilder("sink")
+                                    .addSchema(
+                                            "w_start TIMESTAMP(3)",
+                                            "w_end TIMESTAMP(3)",
+                                            "a_sum bigint")
+                                    .consumedValues(
+                                            Row.of(
+                                                    LocalDateTime.of(2023, 12, 31, 23, 59, 55),
+                                                    localOfSeconds(5),
+                                                    5L),
+                                            Row.of(localOfSeconds(0), localOfSeconds(10), 6L),
+                                            Row.of(localOfSeconds(5), localOfSeconds(15), 1L))
+                                    .build())
+                    .runTableApi(
+                            env ->
+                                    env.createTable(
+                                                    env.getOperationTreeBuilder()
+                                                            .windowTableFunction(
+                                                                    WindowTableFunctionQueryOperation
+                                                                            .WindowKind.HOP,
+                                                                    $("ts"),
+                                                                    List.of(
+                                                                            lit(5).seconds(),
+                                                                            lit(10).seconds()),
+                                                                    env.from("s")
+                                                                            .getQueryOperation()))
+                                            .groupBy($("window_start"), $("window_end"))
+                                            .select(
+                                                    $("window_start"),
+                                                    $("window_end"),
+                                                    $("a").sum()),
+                            "sink")
+                    .runSql(
+                            "SELECT `$$T_PROJECT`.`window_start`, `$$T_PROJECT`.`window_end`, "
+                                    + "`$$T_PROJECT`.`EXPR$0` FROM (\n"
+                                    + "    SELECT `$$T_AGG`.`window_start`, `$$T_AGG`.`window_end`, "
+                                    + "(SUM(`$$T_AGG`.`a`)) AS `EXPR$0` FROM (\n"
+                                    + "        SELECT `$$T_WIN`.`a`, `$$T_WIN`.`b`, `$$T_WIN`.`ts`, "
+                                    + "`$$T_WIN`.`window_start`, `$$T_WIN`.`window_end`, "
+                                    + "`$$T_WIN`.`window_time` FROM TABLE(\n"
+                                    + "            HOP((\n"
+                                    + "                SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b`, "
+                                    + "`$$T_SOURCE`.`ts` FROM `default_catalog`.`default_database`.`s` $$T_SOURCE\n"
+                                    + "            ), DESCRIPTOR(`ts`), INTERVAL '0 00:00:05.000' DAY(2) TO SECOND(3), "
+                                    + "INTERVAL '0 00:00:10.000' DAY(2) TO SECOND(3))\n"
+                                    + "        ) $$T_WIN\n"
+                                    + "    ) $$T_AGG\n"
+                                    + "    GROUP BY `$$T_AGG`.`window_start`, `$$T_AGG`.`window_end`\n"
+                                    + ") $$T_PROJECT")
+                    .build();
+
+    static final TableTestProgram WINDOW_TVF_CUMULATE_QUERY_OPERATION =
+            TableTestProgram.of(
+                            "window-tvf-cumulate-query-operation",
+                            "verifies sql serialization of a programmatic CUMULATE window TVF operation")
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("s")
+                                    .addSchema(
+                                            "a bigint",
+                                            "b string",
+                                            "ts TIMESTAMP(3)",
+                                            "WATERMARK FOR ts AS ts - INTERVAL '1' SECOND")
+                                    .producedValues(
+                                            Row.of(2L, "apple", localOfSeconds(0)),
+                                            Row.of(3L, "apple", localOfSeconds(4)),
+                                            Row.of(1L, "apple", localOfSeconds(7)))
+                                    .build())
+                    .setupTableSink(
+                            SinkTestStep.newBuilder("sink")
+                                    .addSchema(
+                                            "w_start TIMESTAMP(3)",
+                                            "w_end TIMESTAMP(3)",
+                                            "a_sum bigint")
+                                    .consumedValues(
+                                            Row.of(localOfSeconds(0), localOfSeconds(5), 5L),
+                                            Row.of(localOfSeconds(0), localOfSeconds(10), 6L))
+                                    .build())
+                    .runTableApi(
+                            env ->
+                                    env.createTable(
+                                                    env.getOperationTreeBuilder()
+                                                            .windowTableFunction(
+                                                                    WindowTableFunctionQueryOperation
+                                                                            .WindowKind.CUMULATE,
+                                                                    $("ts"),
+                                                                    List.of(
+                                                                            lit(5).seconds(),
+                                                                            lit(10).seconds()),
+                                                                    env.from("s")
+                                                                            .getQueryOperation()))
+                                            .groupBy($("window_start"), $("window_end"))
+                                            .select(
+                                                    $("window_start"),
+                                                    $("window_end"),
+                                                    $("a").sum()),
+                            "sink")
+                    .runSql(
+                            "SELECT `$$T_PROJECT`.`window_start`, `$$T_PROJECT`.`window_end`, "
+                                    + "`$$T_PROJECT`.`EXPR$0` FROM (\n"
+                                    + "    SELECT `$$T_AGG`.`window_start`, `$$T_AGG`.`window_end`, "
+                                    + "(SUM(`$$T_AGG`.`a`)) AS `EXPR$0` FROM (\n"
+                                    + "        SELECT `$$T_WIN`.`a`, `$$T_WIN`.`b`, `$$T_WIN`.`ts`, "
+                                    + "`$$T_WIN`.`window_start`, `$$T_WIN`.`window_end`, "
+                                    + "`$$T_WIN`.`window_time` FROM TABLE(\n"
+                                    + "            CUMULATE((\n"
+                                    + "                SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b`, "
+                                    + "`$$T_SOURCE`.`ts` FROM `default_catalog`.`default_database`.`s` $$T_SOURCE\n"
+                                    + "            ), DESCRIPTOR(`ts`), INTERVAL '0 00:00:05.000' DAY(2) TO SECOND(3), "
+                                    + "INTERVAL '0 00:00:10.000' DAY(2) TO SECOND(3))\n"
+                                    + "        ) $$T_WIN\n"
+                                    + "    ) $$T_AGG\n"
+                                    + "    GROUP BY `$$T_AGG`.`window_start`, `$$T_AGG`.`window_end`\n"
+                                    + ") $$T_PROJECT")
+                    .build();
+
+    static final TableTestProgram WINDOW_TVF_SESSION_QUERY_OPERATION =
+            TableTestProgram.of(
+                            "window-tvf-session-query-operation",
+                            "verifies sql serialization of a programmatic SESSION window TVF operation")
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("s")
+                                    .addSchema(
+                                            "a bigint",
+                                            "b string",
+                                            "ts TIMESTAMP(3)",
+                                            "WATERMARK FOR ts AS ts - INTERVAL '1' SECOND")
+                                    .producedValues(
+                                            Row.of(2L, "apple", localOfSeconds(0)),
+                                            Row.of(3L, "apple", localOfSeconds(4)),
+                                            Row.of(1L, "apple", localOfSeconds(7)))
+                                    .build())
+                    .setupTableSink(
+                            SinkTestStep.newBuilder("sink")
+                                    .addSchema(
+                                            "w_start TIMESTAMP(3)",
+                                            "w_end TIMESTAMP(3)",
+                                            "a_sum bigint")
+                                    .consumedValues(
+                                            Row.of(localOfSeconds(0), localOfSeconds(12), 6L))
+                                    .build())
+                    .runTableApi(
+                            env ->
+                                    env.createTable(
+                                                    env.getOperationTreeBuilder()
+                                                            .windowTableFunction(
+                                                                    WindowTableFunctionQueryOperation
+                                                                            .WindowKind.SESSION,
+                                                                    $("ts"),
+                                                                    List.of(lit(5).seconds()),
+                                                                    env.from("s")
+                                                                            .getQueryOperation()))
+                                            .groupBy($("window_start"), $("window_end"))
+                                            .select(
+                                                    $("window_start"),
+                                                    $("window_end"),
+                                                    $("a").sum()),
+                            "sink")
+                    .runSql(
+                            "SELECT `$$T_PROJECT`.`window_start`, `$$T_PROJECT`.`window_end`, "
+                                    + "`$$T_PROJECT`.`EXPR$0` FROM (\n"
+                                    + "    SELECT `$$T_AGG`.`window_start`, `$$T_AGG`.`window_end`, "
+                                    + "(SUM(`$$T_AGG`.`a`)) AS `EXPR$0` FROM (\n"
+                                    + "        SELECT `$$T_WIN`.`a`, `$$T_WIN`.`b`, `$$T_WIN`.`ts`, "
+                                    + "`$$T_WIN`.`window_start`, `$$T_WIN`.`window_end`, "
+                                    + "`$$T_WIN`.`window_time` FROM TABLE(\n"
+                                    + "            SESSION((\n"
+                                    + "                SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b`, "
+                                    + "`$$T_SOURCE`.`ts` FROM `default_catalog`.`default_database`.`s` $$T_SOURCE\n"
+                                    + "            ), DESCRIPTOR(`ts`), INTERVAL '0 00:00:05.000' DAY(2) TO SECOND(3))\n"
+                                    + "        ) $$T_WIN\n"
+                                    + "    ) $$T_AGG\n"
+                                    + "    GROUP BY `$$T_AGG`.`window_start`, `$$T_AGG`.`window_end`\n"
+                                    + ") $$T_PROJECT")
+                    .build();
+
+    static final TableTestProgram WINDOW_TVF_SESSION_PARTITION_QUERY_OPERATION =
+            TableTestProgram.of(
+                            "window-tvf-session-partition-query-operation",
+                            "verifies sql serialization of a programmatic per-key SESSION window TVF operation")
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("s")
+                                    .addSchema(
+                                            "a bigint",
+                                            "b string",
+                                            "ts TIMESTAMP(3)",
+                                            "WATERMARK FOR ts AS ts - INTERVAL '1' SECOND")
+                                    .producedValues(
+                                            Row.of(2L, "apple", localOfSeconds(0)),
+                                            Row.of(3L, "apple", localOfSeconds(4)),
+                                            Row.of(1L, "banana", localOfSeconds(7)))
+                                    .build())
+                    .setupTableSink(
+                            SinkTestStep.newBuilder("sink")
+                                    .addSchema(
+                                            "b string",
+                                            "w_start TIMESTAMP(3)",
+                                            "w_end TIMESTAMP(3)",
+                                            "a_sum bigint")
+                                    .consumedValues(
+                                            Row.of(
+                                                    "apple",
+                                                    localOfSeconds(0),
+                                                    localOfSeconds(9),
+                                                    5L),
+                                            Row.of(
+                                                    "banana",
+                                                    localOfSeconds(7),
+                                                    localOfSeconds(12),
+                                                    1L))
+                                    .build())
+                    .runTableApi(
+                            env ->
+                                    env.createTable(
+                                                    env.getOperationTreeBuilder()
+                                                            .windowTableFunction(
+                                                                    WindowTableFunctionQueryOperation
+                                                                            .WindowKind.SESSION,
+                                                                    $("ts"),
+                                                                    List.of(lit(5).seconds()),
+                                                                    List.of($("b")),
+                                                                    env.from("s")
+                                                                            .getQueryOperation()))
+                                            .groupBy($("b"), $("window_start"), $("window_end"))
+                                            .select(
+                                                    $("b"),
+                                                    $("window_start"),
+                                                    $("window_end"),
+                                                    $("a").sum()),
+                            "sink")
+                    .runSql(
+                            "SELECT `$$T_PROJECT`.`b`, `$$T_PROJECT`.`window_start`, "
+                                    + "`$$T_PROJECT`.`window_end`, `$$T_PROJECT`.`EXPR$0` FROM (\n"
+                                    + "    SELECT `$$T_AGG`.`b`, `$$T_AGG`.`window_start`, "
+                                    + "`$$T_AGG`.`window_end`, (SUM(`$$T_AGG`.`a`)) AS `EXPR$0` FROM (\n"
+                                    + "        SELECT `$$T_WIN`.`a`, `$$T_WIN`.`b`, `$$T_WIN`.`ts`, "
+                                    + "`$$T_WIN`.`window_start`, `$$T_WIN`.`window_end`, "
+                                    + "`$$T_WIN`.`window_time` FROM TABLE(\n"
+                                    + "            SESSION((\n"
+                                    + "                SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b`, "
+                                    + "`$$T_SOURCE`.`ts` FROM `default_catalog`.`default_database`.`s` $$T_SOURCE\n"
+                                    + "            ) PARTITION BY (`b`), DESCRIPTOR(`ts`), "
+                                    + "INTERVAL '0 00:00:05.000' DAY(2) TO SECOND(3))\n"
+                                    + "        ) $$T_WIN\n"
+                                    + "    ) $$T_AGG\n"
+                                    + "    GROUP BY `$$T_AGG`.`b`, `$$T_AGG`.`window_start`, "
+                                    + "`$$T_AGG`.`window_end`\n"
+                                    + ") $$T_PROJECT")
+                    .build();
+
     private static Instant dayOfSeconds(int second) {
         return LocalDateTime.of(2024, 1, 1, 0, 0, second).atZone(ZoneId.of("UTC")).toInstant();
+    }
+
+    private static LocalDateTime localOfSeconds(int second) {
+        return LocalDateTime.of(2024, 1, 1, 0, 0, second);
     }
 
     static final TableTestProgram JOIN_QUERY_OPERATION =
@@ -478,6 +812,34 @@ public class QueryOperationTestPrograms {
                                     + "    LATERAL TABLE(`default_catalog`.`default_database`.`udtf`(`b`)) $$T_LAT(`f0`) ON TRUE")
                     .build();
 
+    static final TableTestProgram UNION_QUERY_OPERATION =
+            TableTestProgram.of("union-query-operation", "verifies sql serialization")
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("s")
+                                    .addSchema("a bigint", "b string")
+                                    .producedValues(Row.of(1L, "abc"))
+                                    .build())
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("t")
+                                    .addSchema("a bigint", "b string")
+                                    .producedValues(Row.of(2L, "cde"))
+                                    .build())
+                    .setupTableSink(
+                            SinkTestStep.newBuilder("sink")
+                                    .addSchema("a bigint", "b string")
+                                    .consumedValues(Row.of(1L, "abc"), Row.of(2L, "cde"))
+                                    .build())
+                    .runTableApi(t -> t.from("s").union(t.from("t")), "sink")
+                    .runSql(
+                            "SELECT `a`, `b` FROM (\n"
+                                    + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
+                                    + "`default_catalog`.`default_database`.`s` $$T_SOURCE\n"
+                                    + ") UNION (\n"
+                                    + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
+                                    + "`default_catalog`.`default_database`.`t` $$T_SOURCE\n"
+                                    + ")")
+                    .build();
+
     static final TableTestProgram UNION_ALL_QUERY_OPERATION =
             TableTestProgram.of("union-all-query-operation", "verifies sql serialization")
                     .setupTableSource(
@@ -501,6 +863,118 @@ public class QueryOperationTestPrograms {
                                     + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
                                     + "`default_catalog`.`default_database`.`s` $$T_SOURCE\n"
                                     + ") UNION ALL (\n"
+                                    + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
+                                    + "`default_catalog`.`default_database`.`t` $$T_SOURCE\n"
+                                    + ")")
+                    .build();
+
+    static final TableTestProgram INTERSECT_QUERY_OPERATION =
+            TableTestProgram.of("intersect-query-operation", "verifies sql serialization")
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("s")
+                                    .addSchema("a bigint", "b string")
+                                    .producedValues(Row.of(1L, "abc"))
+                                    .build())
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("t")
+                                    .addSchema("a bigint", "b string")
+                                    .producedValues(Row.of(2L, "cde"))
+                                    .build())
+                    .setupTableSink(
+                            SinkTestStep.newBuilder("sink")
+                                    .addSchema("a bigint", "b string")
+                                    .consumedValues(new Row[0])
+                                    .build())
+                    .runTableApi(t -> t.from("s").intersect(t.from("t")), "sink")
+                    .runSql(
+                            "SELECT `a`, `b` FROM (\n"
+                                    + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
+                                    + "`default_catalog`.`default_database`.`s` $$T_SOURCE\n"
+                                    + ") INTERSECT (\n"
+                                    + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
+                                    + "`default_catalog`.`default_database`.`t` $$T_SOURCE\n"
+                                    + ")")
+                    .build();
+
+    static final TableTestProgram INTERSECT_ALL_QUERY_OPERATION =
+            TableTestProgram.of("intersect-all-query-operation", "verifies sql serialization")
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("s")
+                                    .addSchema("a bigint", "b string")
+                                    .producedValues(Row.of(1L, "abc"))
+                                    .build())
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("t")
+                                    .addSchema("a bigint", "b string")
+                                    .producedValues(Row.of(2L, "cde"))
+                                    .build())
+                    .setupTableSink(
+                            SinkTestStep.newBuilder("sink")
+                                    .addSchema("a bigint", "b string")
+                                    .consumedValues(new Row[0])
+                                    .build())
+                    .runTableApi(t -> t.from("s").intersectAll(t.from("t")), "sink")
+                    .runSql(
+                            "SELECT `a`, `b` FROM (\n"
+                                    + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
+                                    + "`default_catalog`.`default_database`.`s` $$T_SOURCE\n"
+                                    + ") INTERSECT ALL (\n"
+                                    + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
+                                    + "`default_catalog`.`default_database`.`t` $$T_SOURCE\n"
+                                    + ")")
+                    .build();
+
+    static final TableTestProgram MINUS_QUERY_OPERATION =
+            TableTestProgram.of("minus-query-operation", "verifies sql serialization")
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("s")
+                                    .addSchema("a bigint", "b string")
+                                    .producedValues(Row.of(1L, "abc"))
+                                    .build())
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("t")
+                                    .addSchema("a bigint", "b string")
+                                    .producedValues(Row.of(2L, "cde"))
+                                    .build())
+                    .setupTableSink(
+                            SinkTestStep.newBuilder("sink")
+                                    .addSchema("a bigint", "b string")
+                                    .consumedValues(Row.of(1L, "abc"))
+                                    .build())
+                    .runTableApi(t -> t.from("s").minus(t.from("t")), "sink")
+                    .runSql(
+                            "SELECT `a`, `b` FROM (\n"
+                                    + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
+                                    + "`default_catalog`.`default_database`.`s` $$T_SOURCE\n"
+                                    + ") EXCEPT (\n"
+                                    + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
+                                    + "`default_catalog`.`default_database`.`t` $$T_SOURCE\n"
+                                    + ")")
+                    .build();
+
+    static final TableTestProgram MINUS_ALL_QUERY_OPERATION =
+            TableTestProgram.of("minus-all-query-operation", "verifies sql serialization")
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("s")
+                                    .addSchema("a bigint", "b string")
+                                    .producedValues(Row.of(1L, "abc"))
+                                    .build())
+                    .setupTableSource(
+                            SourceTestStep.newBuilder("t")
+                                    .addSchema("a bigint", "b string")
+                                    .producedValues(Row.of(2L, "cde"))
+                                    .build())
+                    .setupTableSink(
+                            SinkTestStep.newBuilder("sink")
+                                    .addSchema("a bigint", "b string")
+                                    .consumedValues(Row.of(1L, "abc"))
+                                    .build())
+                    .runTableApi(t -> t.from("s").minusAll(t.from("t")), "sink")
+                    .runSql(
+                            "SELECT `a`, `b` FROM (\n"
+                                    + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
+                                    + "`default_catalog`.`default_database`.`s` $$T_SOURCE\n"
+                                    + ") EXCEPT ALL (\n"
                                     + "    SELECT `$$T_SOURCE`.`a`, `$$T_SOURCE`.`b` FROM "
                                     + "`default_catalog`.`default_database`.`t` $$T_SOURCE\n"
                                     + ")")
@@ -1544,5 +2018,89 @@ public class QueryOperationTestPrograms {
                                                     .asArgument("r"),
                                             lit(1).asArgument("i")),
                             "sink")
+                    .build();
+
+    private static final String SNAPSHOT_PROBE_DDL =
+            "CREATE TABLE probe (pk STRING, pv INT, pts TIMESTAMP(3), WATERMARK FOR pts AS pts)"
+                    + " WITH ('connector' = 'values', 'bounded' = 'false')";
+
+    private static final String SNAPSHOT_BUILD_DDL =
+            "CREATE TABLE b (bk STRING, bv INT, bts TIMESTAMP(3), WATERMARK FOR bts AS bts)"
+                    + " WITH ('connector' = 'values', 'bounded' = 'false',"
+                    + " 'changelog-mode' = 'I,UB,UA,D')";
+
+    private static ApiExpression snapshotLoadCompletedTime() {
+        return lit(LocalDateTime.parse("2026-07-01T00:00:00")).cast(DataTypes.TIMESTAMP_LTZ(3));
+    }
+
+    static final TableTestProgram SNAPSHOT_INNER_JOIN =
+            TableTestProgram.of(
+                            "lateral-snapshot-inner-join-serialization",
+                            "verifies SQL serialization of a LATERAL SNAPSHOT inner join")
+                    .setupSql(SNAPSHOT_PROBE_DDL)
+                    .setupSql(SNAPSHOT_BUILD_DDL)
+                    .runTableApi(
+                            env ->
+                                    env.from("probe")
+                                            .joinLateral(
+                                                    call(
+                                                            "SNAPSHOT",
+                                                            env.from("b").asArgument("input"),
+                                                            descriptor("bts")
+                                                                    .asArgument("on_time")),
+                                                    $("pk").isEqual($("bk")))
+                                            .select($("pk"), $("pv"), $("bk"), $("bv")),
+                            "sink")
+                    .runSql(
+                            "SELECT `$$T_PROJECT`.`pk`, `$$T_PROJECT`.`pv`, `$$T_PROJECT`.`bk`, `$$T_PROJECT`.`bv` FROM (\n"
+                                    + "    SELECT `$$T1_JOIN`.`pk`, `$$T1_JOIN`.`pv`, `$$T1_JOIN`.`pts`, `$$T_LAT`.`bk`, `$$T_LAT`.`bv`, `$$T_LAT`.`bts` FROM (\n"
+                                    + "        SELECT `$$T_SOURCE`.`pk`, `$$T_SOURCE`.`pv`, `$$T_SOURCE`.`pts` FROM `default_catalog`.`default_database`.`probe` $$T_SOURCE\n"
+                                    + "    ) $$T1_JOIN INNER JOIN \n"
+                                    + "        LATERAL TABLE(SNAPSHOT((\n"
+                                    + "            SELECT `$$T_SOURCE`.`bk`, `$$T_SOURCE`.`bv`, `$$T_SOURCE`.`bts` FROM `default_catalog`.`default_database`.`b` $$T_SOURCE\n"
+                                    + "        ), DESCRIPTOR(`bts`), DEFAULT, DEFAULT, DEFAULT)) $$T_LAT(`bk`, `bv`, `bts`) ON `$$T1_JOIN`.`pk` = `$$T_LAT`.`bk`\n"
+                                    + ") $$T_PROJECT")
+                    .build();
+
+    static final TableTestProgram SNAPSHOT_LEFT_JOIN =
+            TableTestProgram.of(
+                            "lateral-snapshot-left-join-serialization",
+                            "verifies SQL serialization of a LATERAL SNAPSHOT left outer join with a "
+                                    + "filtered build side and all optional arguments passed as "
+                                    + "scrambled named arguments")
+                    .setupSql(SNAPSHOT_PROBE_DDL)
+                    .setupSql(SNAPSHOT_BUILD_DDL)
+                    .runTableApi(
+                            env ->
+                                    env.from("probe")
+                                            .leftOuterJoinLateral(
+                                                    call(
+                                                            "SNAPSHOT",
+                                                            snapshotLoadCompletedTime()
+                                                                    .asArgument(
+                                                                            "load_completed_time"),
+                                                            lit(Duration.ofDays(1))
+                                                                    .asArgument("state_ttl"),
+                                                            descriptor("bts").asArgument("on_time"),
+                                                            lit(Duration.ofSeconds(10))
+                                                                    .asArgument(
+                                                                            "load_completed_idle_timeout"),
+                                                            env.from("b")
+                                                                    .filter($("bv").isGreater(10))
+                                                                    .asArgument("input")),
+                                                    $("pk").isEqual($("bk")))
+                                            .select($("pk"), $("pv"), $("bk"), $("bv")),
+                            "sink")
+                    .runSql(
+                            "SELECT `$$T_PROJECT`.`pk`, `$$T_PROJECT`.`pv`, `$$T_PROJECT`.`bk`, `$$T_PROJECT`.`bv` FROM (\n"
+                                    + "    SELECT `$$T1_JOIN`.`pk`, `$$T1_JOIN`.`pv`, `$$T1_JOIN`.`pts`, `$$T_LAT`.`bk`, `$$T_LAT`.`bv`, `$$T_LAT`.`bts` FROM (\n"
+                                    + "        SELECT `$$T_SOURCE`.`pk`, `$$T_SOURCE`.`pv`, `$$T_SOURCE`.`pts` FROM `default_catalog`.`default_database`.`probe` $$T_SOURCE\n"
+                                    + "    ) $$T1_JOIN LEFT OUTER JOIN \n"
+                                    + "        LATERAL TABLE(SNAPSHOT((\n"
+                                    + "            SELECT `$$T_FILTER`.`bk`, `$$T_FILTER`.`bv`, `$$T_FILTER`.`bts` FROM (\n"
+                                    + "                SELECT `$$T_SOURCE`.`bk`, `$$T_SOURCE`.`bv`, `$$T_SOURCE`.`bts` FROM `default_catalog`.`default_database`.`b` $$T_SOURCE\n"
+                                    + "            ) $$T_FILTER WHERE `$$T_FILTER`.`bv` > 10\n"
+                                    + "        ), DESCRIPTOR(`bts`), CAST(TIMESTAMP '2026-07-01 00:00:00' AS TIMESTAMP(3) WITH LOCAL TIME ZONE), INTERVAL '0 00:00:10' DAY(1) TO SECOND(0), INTERVAL '1 00:00:00' DAY(1) TO SECOND(0))) $$T_LAT(`bk`, `bv`, `bts`) ON `$$T1_JOIN`.`pk` = `$$T_LAT`.`bk`\n"
+                                    + ") $$T_PROJECT")
                     .build();
 }

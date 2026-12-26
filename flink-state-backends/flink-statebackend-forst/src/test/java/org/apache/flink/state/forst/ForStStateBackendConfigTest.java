@@ -32,10 +32,7 @@ import org.apache.flink.core.fs.FileSystem;
 import org.apache.flink.core.fs.Path;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.apache.flink.runtime.execution.Environment;
-import org.apache.flink.runtime.jobgraph.JobVertexID;
 import org.apache.flink.runtime.operators.testutils.MockEnvironment;
-import org.apache.flink.runtime.query.KvStateRegistry;
-import org.apache.flink.runtime.query.TaskKvStateRegistry;
 import org.apache.flink.runtime.state.CheckpointStorageAccess;
 import org.apache.flink.runtime.state.KeyGroupRange;
 import org.apache.flink.runtime.state.KeyedStateBackendParametersImpl;
@@ -56,7 +53,6 @@ import org.forstdb.FlushOptions;
 import org.forstdb.InfoLogLevel;
 import org.forstdb.util.SizeUnit;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
@@ -271,7 +267,6 @@ class ForStStateBackendConfigTest {
     }
 
     @Test
-    @Timeout(value = 60)
     void testCleanRelocatedDbLogs() throws Exception {
         final File folder = TempDirUtils.newFolder(tempFolder);
         final File relocatedDBLogDir = TempDirUtils.newFolder(tempFolder, "db_logs");
@@ -340,7 +335,6 @@ class ForStStateBackendConfigTest {
         final MockEnvironment env = getMockEnvironment(dir1);
         JobID jobID = env.getJobID();
         KeyGroupRange keyGroupRange = new KeyGroupRange(0, 0);
-        TaskKvStateRegistry kvStateRegistry = env.getTaskKvStateRegistry();
         CloseableRegistry cancelStreamRegistry = new CloseableRegistry();
         ForStKeyedStateBackend<Integer> keyedBackend =
                 forStStateBackend.createAsyncKeyedStateBackend(
@@ -351,7 +345,6 @@ class ForStStateBackendConfigTest {
                                 IntSerializer.INSTANCE,
                                 1,
                                 keyGroupRange,
-                                kvStateRegistry,
                                 TtlTimeProvider.DEFAULT,
                                 new UnregisteredMetricsGroup(),
                                 Collections.emptyList(),
@@ -385,8 +378,6 @@ class ForStStateBackendConfigTest {
             try {
                 JobID jobID = env.getJobID();
                 KeyGroupRange keyGroupRange = new KeyGroupRange(0, 0);
-                TaskKvStateRegistry kvStateRegistry =
-                        new KvStateRegistry().createTaskRegistry(env.getJobID(), new JobVertexID());
                 CloseableRegistry cancelStreamRegistry = new CloseableRegistry();
                 forStStateBackend.createAsyncKeyedStateBackend(
                         new KeyedStateBackendParametersImpl<>(
@@ -396,7 +387,6 @@ class ForStStateBackendConfigTest {
                                 IntSerializer.INSTANCE,
                                 1,
                                 keyGroupRange,
-                                kvStateRegistry,
                                 TtlTimeProvider.DEFAULT,
                                 new UnregisteredMetricsGroup(),
                                 Collections.emptyList(),
@@ -431,8 +421,6 @@ class ForStStateBackendConfigTest {
             try {
                 JobID jobID = env.getJobID();
                 KeyGroupRange keyGroupRange = new KeyGroupRange(0, 0);
-                TaskKvStateRegistry kvStateRegistry =
-                        new KvStateRegistry().createTaskRegistry(env.getJobID(), new JobVertexID());
                 CloseableRegistry cancelStreamRegistry = new CloseableRegistry();
                 ForStKeyedStateBackend<Integer> keyedStateBackend =
                         forStStateBackend.createAsyncKeyedStateBackend(
@@ -443,7 +431,6 @@ class ForStStateBackendConfigTest {
                                         IntSerializer.INSTANCE,
                                         1,
                                         keyGroupRange,
-                                        kvStateRegistry,
                                         TtlTimeProvider.DEFAULT,
                                         new UnregisteredMetricsGroup(),
                                         Collections.emptyList(),

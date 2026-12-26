@@ -21,10 +21,13 @@ import org.apache.flink.annotation.Internal;
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.api.common.operators.ProcessingTimeService.ProcessingTimeCallback;
+import org.apache.flink.api.common.state.RegionalCheckpointInfo;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.NettyShuffleEnvironmentOptions;
+import org.apache.flink.configuration.PipelineOptions;
+import org.apache.flink.configuration.PipelineOptions.ForwardEdgeParallelismMismatchMode;
 import org.apache.flink.configuration.TaskManagerOptions;
 import org.apache.flink.core.execution.RecoveryClaimMode;
 import org.apache.flink.core.fs.AutoCloseableRegistry;
@@ -49,6 +52,7 @@ import org.apache.flink.runtime.checkpoint.channel.InputChannelInfo;
 import org.apache.flink.runtime.checkpoint.channel.RecoveryCheckpointTrigger;
 import org.apache.flink.runtime.checkpoint.channel.SequentialChannelStateReader;
 import org.apache.flink.runtime.checkpoint.filemerging.FileMergingSnapshotManager;
+import org.apache.flink.runtime.deployment.ResultPartitionDeploymentDescriptor;
 import org.apache.flink.runtime.execution.CancelTaskException;
 import org.apache.flink.runtime.execution.Environment;
 import org.apache.flink.runtime.io.AvailabilityProvider;
@@ -1081,6 +1085,12 @@ public abstract class StreamTask<OUT, OP extends StreamOperator<OUT>>
             Optional<FetchedChannelState> state =
                     reader.readInputData(inputGates, createRecordFilterContext());
             if (state.isPresent()) {
+                // The task owns the spill files until a drainer releases them; registering here
+                // deletes them on cleanUp() if recovery aborts anywhere between fetch and drain
+                // (the drainer never gets built, a mailbox mail is rejected or dropped, drain() is
+                // never scheduled). close() is idempotent, so a completed drain makes this a no-op.
+                // If cleanUp() already ran, the registry closes the state right here instead.
+                resourceCloser.registerCloseable(state.get());
                 LOG.info(
                         "Fetched and filtered the recovered channel state into {} spill file(s).",
                         state.get().files().size());
@@ -1323,9 +1333,9 @@ public abstract class StreamTask<OUT, OP extends StreamOperator<OUT>>
     @Override
     public final void cleanUp(Throwable throwable) throws Exception {
         LOG.debug(
-                String.format(
-                        "Cleanup StreamTask (operators closed: %b, cancelled: %b)",
-                        closedOperators, canceled),
+                "Cleanup StreamTask (operators closed: {}, cancelled: {})",
+                closedOperators,
+                canceled,
                 throwable);
 
         failing = !canceled && throwable != null;
@@ -1814,6 +1824,36 @@ public abstract class StreamTask<OUT, OP extends StreamOperator<OUT>>
                 String.format("checkpoint %d subsumed", checkpointId));
     }
 
+    @Override
+    public Future<Void> notifyRegionalCheckpointCompleteAsync(
+            long checkpointId, RegionalCheckpointInfo info) {
+        return notifyCheckpointOperation(
+                () -> notifyCheckpointComplete(checkpointId, info),
+                String.format("regional checkpoint %d complete", checkpointId));
+    }
+
+    @Override
+    public Future<Void> notifyRegionalCheckpointFallbackAsync(
+            long checkpointId, long fallbackCheckpointId) {
+        return notifyCheckpointOperation(
+                () -> notifyRegionalCheckpointFallback(checkpointId, fallbackCheckpointId),
+                String.format(
+                        "regional checkpoint %d fallback to %d",
+                        checkpointId, fallbackCheckpointId));
+    }
+
+    private void notifyRegionalCheckpointFallback(long checkpointId, long fallbackCheckpointId)
+            throws Exception {
+        // An abort notification can later repeat the latest completed checkpoint ID. Never
+        // translate such a replay into a commit for a task that fell back.
+        if (checkpointId <= latestReportCheckpointId) {
+            return;
+        }
+        latestReportCheckpointId = checkpointId;
+        subtaskCheckpointCoordinator.notifyRegionalCheckpointFallback(
+                checkpointId, fallbackCheckpointId, operatorChain, this::isRunning);
+    }
+
     private Future<Void> notifyCheckpointOperation(
             RunnableWithException runnable, String description) {
         CompletableFuture<Void> result = new CompletableFuture<>();
@@ -1834,6 +1874,11 @@ public abstract class StreamTask<OUT, OP extends StreamOperator<OUT>>
     }
 
     private void notifyCheckpointComplete(long checkpointId) throws Exception {
+        notifyCheckpointComplete(checkpointId, null);
+    }
+
+    private void notifyCheckpointComplete(long checkpointId, @Nullable RegionalCheckpointInfo info)
+            throws Exception {
         LOG.debug("Notify checkpoint {} complete on task {}", checkpointId, getName());
 
         if (checkpointId <= latestReportCheckpointId) {
@@ -1842,8 +1887,13 @@ public abstract class StreamTask<OUT, OP extends StreamOperator<OUT>>
 
         latestReportCheckpointId = checkpointId;
 
-        subtaskCheckpointCoordinator.notifyCheckpointComplete(
-                checkpointId, operatorChain, this::isRunning);
+        if (info == null) {
+            subtaskCheckpointCoordinator.notifyCheckpointComplete(
+                    checkpointId, operatorChain, this::isRunning);
+        } else {
+            subtaskCheckpointCoordinator.notifyRegionalCheckpointComplete(
+                    checkpointId, info, operatorChain, this::isRunning);
+        }
         if (isRunning) {
             if (isCurrentSyncSavepoint(checkpointId)) {
                 finalCheckpointCompleted.complete(null);
@@ -1885,7 +1935,21 @@ public abstract class StreamTask<OUT, OP extends StreamOperator<OUT>>
     public void dispatchOperatorEvent(OperatorID operator, SerializedValue<OperatorEvent> event)
             throws FlinkException {
         try {
+            // Operator events must be urgent: the coordinator considers an event delivered once it
+            // is enqueued here, and it may then take a checkpoint that must include the event's
+            // effect (e.g. AddSplitEvent). Unaligned checkpoint triggers are urgent mails (see
+            // triggerCheckpointAsync), so a normal mail could be overtaken by the trigger. Urgent
+            // mails are executed in FIFO order among themselves (TaskMailboxImpl keeps them in a
+            // dedicated FIFO urgent queue served before the batch; both mails are put with the
+            // same priority), which preserves the ordering.
+            // This is also safe for an aligned trigger (a normal mail): the coordinator's gateway
+            // stays closed from its checkpoint until the task's AcknowledgeCheckpointEvent, which
+            // is sent after the task-side snapshot, so later events can't overtake the snapshot.
+            // As a consequence, events overtake normal mails that were enqueued before them, e.g.
+            // timers
+            // or checkpoint notifications (see OperatorEventHandler#handleOperatorEvent).
             mainMailboxExecutor.execute(
+                    MailboxExecutor.MailOptions.urgent(),
                     () -> operatorChain.dispatchOperatorEvent(operator, event),
                     "dispatch operator event");
         } catch (RejectedExecutionException e) {
@@ -2040,13 +2104,64 @@ public abstract class StreamTask<OUT, OP extends StreamOperator<OUT>>
 
     private static void replaceForwardPartitionerIfConsumerParallelismDoesNotMatch(
             Environment environment, NonChainedOutput streamOutput, int outputIndex) {
-        if (streamOutput.getPartitioner() instanceof ForwardPartitioner
-                && environment.getWriter(outputIndex).getNumberOfSubpartitions()
-                        != environment.getTaskInfo().getNumberOfParallelSubtasks()) {
-            LOG.debug(
-                    "Replacing forward partitioner with rebalance for {}",
-                    environment.getTaskInfo().getTaskNameWithSubtasks());
-            streamOutput.setPartitioner(new RebalancePartitioner<>());
+        final int producerParallelism = environment.getTaskInfo().getNumberOfParallelSubtasks();
+        // The number of subpartitions isn't the consumer parallelism on a POINTWISE edge, so the
+        // actual consumer parallelism is passed through the deployment descriptor.
+        final int consumerParallelism = environment.getWriterConsumerParallelism(outputIndex);
+        if (!(streamOutput.getPartitioner() instanceof ForwardPartitioner)
+                // An undecided consumer parallelism is not a mismatch.
+                || consumerParallelism
+                        == ResultPartitionDeploymentDescriptor.UNKNOWN_CONSUMER_PARALLELISM
+                || consumerParallelism == producerParallelism) {
+            return;
+        }
+
+        final ForwardEdgeParallelismMismatchMode mode =
+                environment
+                        .getJobConfiguration()
+                        .get(PipelineOptions.FORWARD_EDGE_PARALLELISM_MISMATCH_MODE);
+        final String taskNameWithSubtasks = environment.getTaskInfo().getTaskNameWithSubtasks();
+        switch (mode) {
+            case REBALANCE:
+                LOG.warn(
+                        "Replacing forward partitioner with rebalance for {} "
+                                + "(producer parallelism {} != consumer parallelism {}). This may "
+                                + "reorder records and produce incorrect results for order-sensitive "
+                                + "(changelog) streams. Set '{}' to {} or {} to avoid it.",
+                        taskNameWithSubtasks,
+                        producerParallelism,
+                        consumerParallelism,
+                        PipelineOptions.FORWARD_EDGE_PARALLELISM_MISMATCH_MODE.key(),
+                        ForwardEdgeParallelismMismatchMode.FAIL,
+                        ForwardEdgeParallelismMismatchMode.KEEP_FORWARD);
+                streamOutput.setPartitioner(new RebalancePartitioner<>());
+                break;
+            case KEEP_FORWARD:
+                LOG.warn(
+                        "Keeping forward partitioner for {} despite a parallelism mismatch "
+                                + "(producer parallelism {} != consumer parallelism {}). Record order "
+                                + "is preserved but records are funneled to a single consumer subtask, "
+                                + "leaving the remaining consumer subtasks idle.",
+                        taskNameWithSubtasks,
+                        producerParallelism,
+                        consumerParallelism);
+                break;
+            case FAIL:
+                throw new FlinkRuntimeException(
+                        String.format(
+                                "Forward partitioning cannot be preserved across a parallelism change "
+                                        + "for %s (producer parallelism %d != consumer parallelism %d). "
+                                        + "Silently downgrading a FORWARD edge to a redistributing "
+                                        + "exchange can reorder records and corrupt order-sensitive "
+                                        + "(changelog) results. Set %s to %s or %s to allow it.",
+                                taskNameWithSubtasks,
+                                producerParallelism,
+                                consumerParallelism,
+                                PipelineOptions.FORWARD_EDGE_PARALLELISM_MISMATCH_MODE.key(),
+                                ForwardEdgeParallelismMismatchMode.REBALANCE,
+                                ForwardEdgeParallelismMismatchMode.KEEP_FORWARD));
+            default:
+                throw new IllegalStateException("Unhandled mode: " + mode);
         }
     }
 

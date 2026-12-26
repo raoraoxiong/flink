@@ -55,6 +55,7 @@ import org.apache.flink.runtime.state.StatePartitionStreamProvider;
 import org.apache.flink.runtime.state.StateSnapshotContext;
 import org.apache.flink.runtime.state.StateSnapshotContextSynchronousImpl;
 import org.apache.flink.util.CloseableIterable;
+import org.apache.flink.util.FlinkRuntimeException;
 import org.apache.flink.util.IOUtils;
 
 import org.apache.flink.shaded.guava33.com.google.common.io.Closer;
@@ -154,15 +155,8 @@ public class StreamOperatorStateHandler {
 
     public void dispose() throws Exception {
         try (Closer closer = Closer.create()) {
-            if (closeableRegistry.unregisterCloseable(operatorStateBackend)) {
-                closer.register(operatorStateBackend);
-            }
-            if (closeableRegistry.unregisterCloseable(keyedStateBackend)) {
-                closer.register(keyedStateBackend);
-            }
-            if (closeableRegistry.unregisterCloseable(asyncKeyedStateBackend)) {
-                closer.register(asyncKeyedStateBackend);
-            }
+            // The guava's closer will invoke these registered methods in reverse order of
+            // registration, so we register dispose before close here.
             if (operatorStateBackend != null) {
                 closer.register(operatorStateBackend::dispose);
             }
@@ -171,6 +165,15 @@ public class StreamOperatorStateHandler {
             }
             if (asyncKeyedStateBackend != null) {
                 closer.register(asyncKeyedStateBackend::dispose);
+            }
+            if (closeableRegistry.unregisterCloseable(operatorStateBackend)) {
+                closer.register(operatorStateBackend);
+            }
+            if (closeableRegistry.unregisterCloseable(keyedStateBackend)) {
+                closer.register(keyedStateBackend);
+            }
+            if (closeableRegistry.unregisterCloseable(asyncKeyedStateBackend)) {
+                closer.register(asyncKeyedStateBackend);
             }
         }
     }
@@ -355,6 +358,16 @@ public class StreamOperatorStateHandler {
         }
     }
 
+    void notifyRegionalCheckpointFallback(long checkpointId) {
+        // Only the backend's new snapshot is aborted. User functions get the fallback callback.
+        try {
+            notifyCheckpointAborted(checkpointId);
+        } catch (Exception e) {
+            throw new FlinkRuntimeException(
+                    "Could not abort the local snapshot for checkpoint " + checkpointId, e);
+        }
+    }
+
     public void notifyCheckpointAborted(long checkpointId) throws Exception {
         if (keyedStateBackend instanceof CheckpointListener) {
             ((CheckpointListener) keyedStateBackend).notifyCheckpointAborted(checkpointId);
@@ -455,6 +468,22 @@ public class StreamOperatorStateHandler {
                 CheckpointableKeyedStateBackend rawBackend = keyedStateBackend;
 
                 rawBackend.setCurrentKey(key);
+            } catch (Exception e) {
+                throw new RuntimeException(
+                        "Exception occurred while setting the current key context.", e);
+            }
+        }
+    }
+
+    /** See {@link KeyedStateBackend#moveToNextKey}. */
+    @SuppressWarnings({"unchecked"})
+    public void moveToNextKey(Object key) {
+        if (keyedStateBackend != null) {
+            try {
+                @SuppressWarnings("rawtypes")
+                CheckpointableKeyedStateBackend rawBackend = keyedStateBackend;
+
+                rawBackend.moveToNextKey(key);
             } catch (Exception e) {
                 throw new RuntimeException(
                         "Exception occurred while setting the current key context.", e);

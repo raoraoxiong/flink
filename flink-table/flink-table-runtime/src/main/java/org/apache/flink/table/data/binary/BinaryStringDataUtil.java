@@ -18,15 +18,15 @@
 package org.apache.flink.table.data.binary;
 
 import org.apache.flink.core.memory.MemorySegment;
-import org.apache.flink.table.api.TableException;
+import org.apache.flink.table.api.TableRuntimeException;
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.DecimalDataUtils;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.runtime.util.SegmentsUtil;
-import org.apache.flink.table.runtime.util.StringUtf8Utils;
 import org.apache.flink.table.utils.DateTimeUtils;
 import org.apache.flink.table.utils.EncodingUtils;
+import org.apache.flink.util.SwarUtils;
 
 import java.math.BigDecimal;
 import java.security.MessageDigest;
@@ -156,7 +156,7 @@ public class BinaryStringDataUtil {
     }
 
     /** Parse a {@link StringData} to boolean. */
-    public static boolean toBoolean(BinaryStringData str) throws TableException {
+    public static boolean toBoolean(BinaryStringData str) {
         BinaryStringData lowerCase = str.toLowerCase();
         if (TRUE_STRINGS.contains(lowerCase)) {
             return true;
@@ -164,7 +164,7 @@ public class BinaryStringDataUtil {
         if (FALSE_STRINGS.contains(lowerCase)) {
             return false;
         }
-        throw new TableException("Cannot parse '" + str + "' as BOOLEAN.");
+        throw new TableRuntimeException("Cannot cast '" + str + "' as BOOLEAN.");
     }
 
     /** Calculate the hash value of the given bytes use {@link MessageDigest}. */
@@ -667,21 +667,15 @@ public class BinaryStringDataUtil {
             return null;
         }
         str.ensureMaterialized();
-        if (str.equals(EMPTY_UTF8)) {
+        if (str.getSizeInBytes() == 0) {
             return EMPTY_UTF8;
         }
 
         int start;
-        int end;
-        int numChars = str.numChars();
-
         if (pos > 0) {
             start = pos - 1;
-            if (start >= numChars) {
-                return EMPTY_UTF8;
-            }
         } else if (pos < 0) {
-            start = numChars + pos;
+            start = str.numChars() + pos;
             if (start < 0) {
                 return EMPTY_UTF8;
             }
@@ -689,11 +683,8 @@ public class BinaryStringDataUtil {
             start = 0;
         }
 
-        if ((numChars - start) < length) {
-            end = numChars;
-        } else {
-            end = start + length;
-        }
+        // substring stops at the end of the string, so only a negative pos needs the char count
+        final int end = (int) Math.min((long) start + length, Integer.MAX_VALUE);
         return str.substring(start, end);
     }
 
@@ -805,10 +796,17 @@ public class BinaryStringDataUtil {
         str.ensureMaterialized();
         if (str.inFirstSegment()) {
             byte[] result = new byte[str.getSizeInBytes()];
+            byte[] heap = str.getSegments()[0].getHeapMemory();
             // position in byte
-            int byteIdx = 0;
+            int byteIdx =
+                    heap != null ? SwarUtils.reverseAsciiPrefix(heap, str.getOffset(), result) : 0;
             while (byteIdx < str.getSizeInBytes()) {
-                int charBytes = numBytesForFirstByte(str.getByteOneSegment(byteIdx));
+                byte b = str.getByteOneSegment(byteIdx);
+                if (b >= 0) {
+                    result[result.length - 1 - byteIdx++] = b;
+                    continue;
+                }
+                int charBytes = numBytesForFirstByte(b);
                 str.getSegments()[0].get(
                         str.getOffset() + byteIdx,
                         result,

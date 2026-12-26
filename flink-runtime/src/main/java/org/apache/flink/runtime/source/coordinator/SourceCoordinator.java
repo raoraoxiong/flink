@@ -35,6 +35,7 @@ import org.apache.flink.api.connector.source.SupportsHandleExecutionAttemptSourc
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.flink.core.memory.DataInputViewStreamWrapper;
 import org.apache.flink.core.memory.DataOutputViewStreamWrapper;
+import org.apache.flink.runtime.checkpoint.CheckpointCoordinator;
 import org.apache.flink.runtime.operators.coordination.CoordinatorStore;
 import org.apache.flink.runtime.operators.coordination.OperatorCoordinator;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
@@ -65,7 +66,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -103,6 +106,8 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
 
     private final WatermarkAggregator<Integer> combinedWatermark = new WatermarkAggregator<>();
 
+    private volatile Watermark watermarkInGroup;
+
     private final WatermarkAlignmentParams watermarkAlignmentParams;
 
     private final JobID jobID;
@@ -121,6 +126,11 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
 
     /** The context containing the states of the coordinator. */
     private final SourceCoordinatorContext<SplitT> context;
+
+    // Refer to the bytes already captured at the barrier. Taking another enumerator snapshot
+    // during correction would include assignments and discoveries after that barrier.
+    private final Map<Long, byte[]> regionalSnapshots = new HashMap<>();
+    private final Map<Long, Set<Integer>> fallbackReaders = new HashMap<>();
 
     private final CoordinatorStore coordinatorStore;
 
@@ -317,6 +327,12 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
                 closeQuietly(enumerator);
             }
             closeQuietly(context);
+            // After closing the context, which drops queued reports. A recreated coordinator shares
+            // the store and may already have reported if this close() outlived the closing
+            // timeout, so only the entry this coordinator wrote is removed.
+            if (started && watermarkAlignmentParams.isEnabled()) {
+                removeFromGroup();
+            }
             LOG.info("Source coordinator for source {} closed.", operatorName);
         }
     }
@@ -362,6 +378,7 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
 
                     context.unregisterSourceReader(subtaskId, attemptNumber);
                     context.attemptFailed(subtaskId, attemptNumber);
+                    removeWatermarkOfSubtask(subtaskId);
                 },
                 "handling subtask %d (#%d) failure",
                 subtaskId,
@@ -379,6 +396,7 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
                             operatorName);
 
                     context.subtaskReset(subtaskId);
+                    removeWatermarkOfSubtask(subtaskId);
 
                     final List<SplitT> splitsToAddBack =
                             context.getAndRemoveUncheckpointedAssignment(subtaskId, checkpointId);
@@ -416,7 +434,81 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
     }
 
     @Override
+    public boolean supportsRegionCheckpoint() {
+        return true;
+    }
+
+    @Override
+    public void checkpointCoordinatorForRegionFallback(
+            long checkpointId,
+            long fallbackCheckpointId,
+            Set<Integer> fallbackSubtaskIds,
+            CompletableFuture<byte[]> resultFuture) {
+        runInEventLoop(
+                () -> {
+                    try {
+                        byte[] original =
+                                checkNotNull(
+                                        regionalSnapshots.get(checkpointId),
+                                        "Missing original source snapshot for checkpoint %s",
+                                        checkpointId);
+                        Map<Integer, LinkedHashSet<SplitT>> returned =
+                                context.getAssignmentTracker()
+                                        .assignmentsToReturn(checkpointId, fallbackSubtaskIds);
+                        byte[] corrected =
+                                returned.isEmpty()
+                                        ? original
+                                        : SourceCoordinatorSerdeUtils.withReturnedSplits(
+                                                original,
+                                                SourceCoordinatorSerdeUtils.serializeAssignments(
+                                                        returned, splitSerializer));
+                        fallbackReaders.put(checkpointId, Set.copyOf(fallbackSubtaskIds));
+                        resultFuture.complete(corrected);
+                    } catch (Throwable error) {
+                        ExceptionUtils.rethrowIfFatalErrorOrOOM(error);
+                        resultFuture.completeExceptionally(error);
+                    }
+                },
+                "correcting source snapshot for checkpoint %d",
+                checkpointId);
+    }
+
+    @Override
+    public void notifyRegionalCheckpointFallback(long checkpointId, long fallbackCheckpointId) {
+        runInEventLoop(
+                () -> {
+                    Set<Integer> readers = fallbackReaders.get(checkpointId);
+                    if (readers != null) {
+                        context.getAssignmentTracker()
+                                .onRegionalCheckpointComplete(checkpointId, readers);
+                        releaseSnapshotsThrough(checkpointId);
+                        // Live readers still own these splits. Return them only on global or local
+                        // reset.
+                        enumerator.notifyCheckpointAborted(checkpointId);
+                    }
+                },
+                "completing regional checkpoint %d",
+                checkpointId);
+    }
+
+    private void releaseSnapshotsThrough(long checkpointId) {
+        regionalSnapshots.keySet().removeIf(id -> id <= checkpointId);
+        fallbackReaders.keySet().removeIf(id -> id <= checkpointId);
+    }
+
+    @Override
     public void checkpointCoordinator(long checkpointId, CompletableFuture<byte[]> result) {
+        CheckpointCoordinator coordinator =
+                context.getCoordinatorContext().getCheckpointCoordinator();
+        checkpointCoordinator(
+                checkpointId,
+                result,
+                coordinator != null && coordinator.isRegionalCheckpointCandidate(checkpointId));
+    }
+
+    @VisibleForTesting
+    void checkpointCoordinator(
+            long checkpointId, CompletableFuture<byte[]> result, boolean retainForCorrection) {
         runInEventLoop(
                 () -> {
                     LOG.debug(
@@ -444,7 +536,11 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
                             }
                         } else {
                             context.onCheckpoint(checkpointId);
-                            result.complete(toBytes(checkpointId));
+                            byte[] snapshot = toBytes(checkpointId);
+                            if (retainForCorrection) {
+                                regionalSnapshots.put(checkpointId, snapshot);
+                            }
+                            result.complete(snapshot);
                         }
                     } catch (Throwable e) {
                         ExceptionUtils.rethrowIfFatalErrorOrOOM(e);
@@ -468,6 +564,7 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
                             "Marking checkpoint {} as completed for source {}.",
                             checkpointId,
                             operatorName);
+                    releaseSnapshotsThrough(checkpointId);
                     context.onCheckpointComplete(checkpointId);
                     enumerator.notifyCheckpointComplete(checkpointId);
                 },
@@ -483,6 +580,8 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
                             "Marking checkpoint {} as aborted for source {}.",
                             checkpointId,
                             operatorName);
+                    regionalSnapshots.remove(checkpointId);
+                    fallbackReaders.remove(checkpointId);
                     enumerator.notifyCheckpointAborted(checkpointId);
                 },
                 "calling notifyCheckpointAborted()");
@@ -520,8 +619,7 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
                     byte[] enumeratorData =
                             SourceCoordinatorSerdeUtils.readBytes(in, enumeratorDataLength);
 
-                    final EnumChkT enumeratorCheckpoint = deserializeCheckpoint(enumeratorData);
-                    enumerator = source.restoreEnumerator(context, enumeratorCheckpoint);
+                    restoreEnumerator(enumeratorData);
 
                     context.getAssignmentTracker()
                             .restoreState(source.getSplitSerializer(), assignmentData);
@@ -530,8 +628,7 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
         } else {
             try (TemporaryClassLoaderContext ignored =
                     TemporaryClassLoaderContext.of(userCodeClassLoader)) {
-                final EnumChkT enumeratorCheckpoint = deserializeCheckpoint(checkpointData);
-                enumerator = source.restoreEnumerator(context, enumeratorCheckpoint);
+                restoreEnumerator(checkpointData);
             }
         }
     }
@@ -628,7 +725,7 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
      * @param bytes The checkpoint bytes that was returned from {@link #toBytes(long)}
      * @throws Exception When the deserialization failed.
      */
-    private EnumChkT deserializeCheckpoint(byte[] bytes) throws Exception {
+    private void restoreEnumerator(byte[] bytes) throws Exception {
         try (ByteArrayInputStream bais = new ByteArrayInputStream(bytes);
                 DataInputStream in = new DataInputViewStreamWrapper(bais)) {
             final int coordinatorSerdeVersion = readAndVerifyCoordinatorSerdeVersion(in);
@@ -636,12 +733,23 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
             int serializedEnumChkptSize = in.readInt();
             byte[] serializedEnumChkpt = readBytes(in, serializedEnumChkptSize);
 
+            Map<Integer, LinkedHashSet<SplitT>> returned =
+                    coordinatorSerdeVersion == SourceCoordinatorSerdeUtils.VERSION_2
+                            ? SourceCoordinatorSerdeUtils.deserializeAssignments(
+                                    readBytes(in, in.readInt()), splitSerializer)
+                            : Map.of();
+
             if (coordinatorSerdeVersion != SourceCoordinatorSerdeUtils.VERSION_0
                     && bais.available() > 0) {
                 throw new IOException("Unexpected trailing bytes in enumerator checkpoint data");
             }
 
-            return enumCheckpointSerializer.deserialize(enumSerializerVersion, serializedEnumChkpt);
+            EnumChkT checkpoint =
+                    enumCheckpointSerializer.deserialize(
+                            enumSerializerVersion, serializedEnumChkpt);
+            enumerator = source.restoreEnumerator(context, checkpoint);
+            returned.forEach(
+                    (reader, splits) -> enumerator.addSplitsBack(new ArrayList<>(splits), reader));
         }
     }
 
@@ -726,17 +834,44 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
 
         combinedWatermark
                 .aggregate(subtask, watermark)
-                .ifPresent(
-                        newCombinedWatermark ->
-                                coordinatorStore.computeIfPresent(
-                                        watermarkAlignmentParams.getWatermarkGroup(),
-                                        (key, oldValue) -> {
-                                            WatermarkAggregator<String> watermarkAggregator =
-                                                    (WatermarkAggregator<String>) oldValue;
-                                            watermarkAggregator.aggregate(
-                                                    operatorName, newCombinedWatermark);
-                                            return watermarkAggregator;
-                                        }));
+                .ifPresent(this::updateAggregatedWatermarkOfGroup);
+    }
+
+    private void updateAggregatedWatermarkOfGroup(Watermark newCombinedWatermark) {
+        coordinatorStore.computeIfPresent(
+                watermarkAlignmentParams.getWatermarkGroup(),
+                (key, oldValue) -> {
+                    WatermarkAggregator<String> watermarkAggregator =
+                            (WatermarkAggregator<String>) oldValue;
+                    watermarkAggregator.aggregate(operatorName, newCombinedWatermark);
+                    watermarkInGroup = newCombinedWatermark;
+                    return watermarkAggregator;
+                });
+    }
+
+    /**
+     * Drops the watermark of a failed subtask. It does not bound the restarted attempt, which may
+     * resume from an earlier checkpoint, and keeping it would hold back the group while the subtask
+     * restarts, or for good if the new attempt never reports. A source without watermarks leaves
+     * the group, as at startup.
+     */
+    private void removeWatermarkOfSubtask(int subtaskId) {
+        if (combinedWatermark.remove(subtaskId)) {
+            if (combinedWatermark.keySet().isEmpty()) {
+                removeFromGroup();
+            } else {
+                updateAggregatedWatermarkOfGroup(combinedWatermark.getAggregatedWatermark());
+            }
+        }
+    }
+
+    private void removeFromGroup() {
+        coordinatorStore.computeIfPresent(
+                watermarkAlignmentParams.getWatermarkGroup(),
+                (key, oldValue) -> {
+                    ((WatermarkAggregator<String>) oldValue).remove(operatorName, watermarkInGroup);
+                    return oldValue;
+                });
     }
 
     private void ensureStarted() {
@@ -862,6 +997,32 @@ public class SourceCoordinator<SplitT extends SourceSplit, EnumChkT>
                 return Optional.empty();
             }
             return Optional.of(newAggregatedWatermark);
+        }
+
+        /**
+         * Removes the {@link Watermark} for the given {@code key}.
+         *
+         * @return whether a {@link Watermark} was present for the given {@code key}.
+         */
+        public boolean remove(T key) {
+            WatermarkElement watermarkElement = watermarks.get(key);
+            return watermarkElement != null && remove(key, watermarkElement.watermark);
+        }
+
+        /**
+         * Removes the {@link Watermark} for the given {@code key} only if it is the {@code
+         * expected} instance.
+         *
+         * @return whether the {@link Watermark} was removed.
+         */
+        public boolean remove(T key, Watermark expected) {
+            WatermarkElement watermarkElement = watermarks.get(key);
+            if (watermarkElement == null || watermarkElement.watermark != expected) {
+                return false;
+            }
+            watermarks.remove(key);
+            orderedWatermarks.remove(watermarkElement);
+            return true;
         }
 
         public Set<T> keySet() {

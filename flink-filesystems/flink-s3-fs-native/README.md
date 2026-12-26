@@ -6,6 +6,12 @@ This module provides a native S3 filesystem implementation for Apache Flink usin
 
 The Native S3 FileSystem is a direct implementation of Flink's FileSystem interface using AWS SDK v2, without Hadoop dependencies. It provides exactly-once semantics for checkpointing and file sinks through S3 multipart uploads.
 
+### Cleaning Up Unfinished Uploads
+
+The Native S3 FileSystem never aborts a multipart upload on its own. An upload that is in progress may be referenced by a checkpoint or savepoint, and Flink cannot tell whether that is the case when a stream is closed, cancelled, or fails to commit. Aborting such an upload would make the referencing checkpoint or savepoint unrecoverable. Uploads that are no longer needed (for example after a job is cancelled and never restored, or after a failed commit) therefore remain in the bucket and are billed as storage until they are removed.
+
+**You must configure an S3 lifecycle rule that aborts incomplete multipart uploads** on every bucket written through this file system. Without such a rule, abandoned uploads accumulate indefinitely. See the [S3 documentation on aborting incomplete multipart uploads](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html) for how to configure the rule. Choose a retention period long enough for uploads to finish and for jobs to recover, including any planned downtime. S3 measures this period from when an upload starts. Cleaning up uploads too soon can prevent recovery from older checkpoints or savepoints. This rule does not remove other temporary files. See the [S3-specific FileSink guidance](../../docs/content/docs/connectors/datastream/filesystem.md#s3-specific).
+
 ## Supported URI Schemes
 
 This module supports both `s3://` and `s3a://` URI schemes:
@@ -77,6 +83,7 @@ input.sinkTo(FileSink.forRowFormat(new Path("s3://my-bucket/output"),
 | s3.connection.max | 50 | Maximum HTTP connections in the S3 client connection pool. Applies to sync and async clients, including CRT when enabled. Must be ≥ `s3.bulk-copy.max-concurrent` |
 | s3.async.enabled | true | Enable async read/write with TransferManager |
 | s3.read.buffer.size | 262144 (256KB) | Read buffer size per stream (64KB - 4MB) |
+| s3.delete.batch.enabled | true | Use S3's batch `DeleteObjects` API when recursively deleting a directory, instead of issuing one `DeleteObject` call per file. Disable for S3-compatible stores that do not support multi-object delete |
 
 ### Metrics
 
@@ -109,6 +116,7 @@ The plugin emits the following metric names:
 | Key | Default | Description |
 |-----|---------|-------------|
 | s3.retry.max-num-retries | 3 | Maximum retry attempts for failed S3 requests. Uses the AWS SDK's default retry strategy (exponential backoff with jitter). Set to `0` to disable retries |
+| s3.retry.mode | standard | `standard`: every request retries on its own, which keeps all of them retrying at full speed against a request limit. `adaptive`: additionally a client-side rate limiter, shared by all requests of the S3 client (one per bucket and TaskManager), slows the requests down after throttling answers (HTTP 429, S3 `SlowDown`) and lets them speed up after successful ones, so that many parallel writers settle at the request rate the object store accepts |
 | s3.connection.timeout | 60s | HTTP connection timeout for the S3 client (time to establish a connection) |
 | s3.socket.timeout | 60s | HTTP socket timeout for the S3 client (time to wait for data after connection is established) |
 | s3.connection.max-idle-time | 60s | Maximum idle time for HTTP connections in the connection pool |
@@ -156,6 +164,7 @@ Only the following properties can be overridden at the bucket level. Any other `
 - **Credentials:** `access-key`, `secret-key`, `aws.credentials.provider`
 - **Encryption:** `sse.type`, `sse.kms.key-id`
 - **IAM Assume Role:** `assume-role.arn`, `assume-role.external-id`, `assume-role.session-name`, `assume-role.session-duration`
+- **Delete behavior:** `delete.batch.enabled`
 
 Timeouts, retries, encoding/checksum flags, entropy, upload/copy settings, and the credentials provider chain are configured globally only.
 
@@ -305,15 +314,15 @@ fs.s3.aws.credentials.provider: AnonymousCredentialsProvider
 # virtual-hosted-style addressing by default.
 s3.path-style-access: true
 
-# Required: many S3-compatible servers do not support AWS chunked encoding or
-# AWS-style checksum trailers used by the SDK by default.
-s3.chunked-encoding.enabled: false
-s3.checksum-validation.enabled: false
+# Only for servers that do not support AWS chunked encoding or AWS-style
+# checksum trailers, which the SDK uses by default.
+# s3.chunked-encoding.enabled: false
+# s3.checksum-validation.enabled: false
 ```
 
 The AWS SDK requires a region for custom endpoints. Use the server's region, or `us-east-1` if the server ignores it.
 
-Required compatibility flags vary by server and version. Disable checksum validation only if the server does not support it. The defaults (`path-style-access=false`, `chunked-encoding.enabled=true`, `checksum-validation.enabled=true`) target AWS S3.
+Required compatibility flags vary by server and version. Disable checksum validation only if the server does not support it. SeaweedFS 4.49 and later support both. Versions 4.02 to 4.48 intermittently reject uploads with "The Content-Md5 you specified is not valid" ([seaweedfs#11582](https://github.com/seaweedfs/seaweedfs/issues/11582)), and earlier versions support neither; disable both options on those. The defaults (`path-style-access=false`, `chunked-encoding.enabled=true`, `checksum-validation.enabled=true`) target AWS S3.
 
 ## Memory Optimization for Large Files
 
@@ -435,7 +444,7 @@ If `mvn` is unavailable, fetch the JAR by hand from Maven Central:
 `aws-crt-<version>.jar` (groupId: `software.amazon.awssdk.crt`) — the version is
 declared as the `<dependency>` on `software.amazon.awssdk.crt:aws-crt` inside
 `aws-crt-client-<version>.pom` on Maven Central. The `aws-crt` artifact uses an
-independent versioning scheme (e.g. `0.45.x`) that does **not** track the AWS SDK
+independent versioning scheme (e.g. `0.48.x`) that does **not** track the AWS SDK
 version.
 
 `aws-crt-client` does **not** need to be downloaded — it is bundled inside the fat JAR.
@@ -519,8 +528,6 @@ cat > $FLINK_HOME/conf/config.yaml <<EOF
 s3.endpoint: http://localhost:8333
 fs.s3.aws.credentials.provider: AnonymousCredentialsProvider
 s3.path-style-access: true
-s3.chunked-encoding.enabled: false
-s3.checksum-validation.enabled: false
 EOF
 
 $FLINK_HOME/bin/flink run YourJob.jar

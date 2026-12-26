@@ -295,6 +295,11 @@ public class ChangelogKeyedStateBackend<K>
     }
 
     @Override
+    public void setCurrentKeyForStateAccess(K newKey) {
+        keyedStateBackend.setCurrentKeyForStateAccess(newKey);
+    }
+
+    @Override
     public K getCurrentKey() {
         return keyedStateBackend.getCurrentKey();
     }
@@ -698,7 +703,6 @@ public class ChangelogKeyedStateBackend<K>
                             keyedStateBackend.getLatencyTrackingStateConfig(),
                             keyedStateBackend.getSizeTrackingStateConfig());
             keyValueStatesByName.put(stateDescriptor.getName(), kvState);
-            keyedStateBackend.publishQueryableStateIfEnabled(stateDescriptor, kvState);
         }
         functionDelegationHelper.addOrUpdate(stateDescriptor);
         return (S) kvState;

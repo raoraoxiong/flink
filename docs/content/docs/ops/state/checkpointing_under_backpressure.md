@@ -92,10 +92,10 @@ env.get_checkpoint_config().enable_unaligned_checkpoints()
 {{< /tab >}}
 {{< /tabs >}}
 
-or in the `flink-conf.yml` configuration file:
+or in the `config.yaml` configuration file:
 
-```
-execution.checkpointing.unaligned: true
+```yaml
+execution.checkpointing.unaligned.enabled: true
 ```
 
 ### Aligned checkpoint timeout
@@ -108,9 +108,9 @@ StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironm
 env.getCheckpointConfig().setAlignedCheckpointTimeout(Duration.ofSeconds(30));
 ```
 
-or in the `flink-conf.yml` configuration file:
+or in the `config.yaml` configuration file:
 
-```
+```yaml
 execution.checkpointing.aligned-checkpoint-timeout: 30 s
 ```
 
@@ -195,6 +195,16 @@ from subtask 0 of the stateful operator. Upon restore, we send that copy to all 
 operators. Therefore it might happen that an operator will get the state with changes applied for a
 record that it will soon consume from its checkpointed channels.
 
+#### Rescaling with in-flight data
+
+Restoring from an unaligned checkpoint with a different parallelism is not supported if the new
+parallelism changes the operator chaining of exchanges that hold in-flight data. Some of these
+restores are rejected, while others assign the in-flight data to the wrong exchange without an error
+([FLINK-41962](https://issues.apache.org/jira/browse/FLINK-41962)). To rescale such a job, restore
+it with the original parallelism, trigger a savepoint, and restore from the savepoint with the new
+parallelism. See [checkpoints vs. savepoints]({{< ref "docs/ops/state/checkpoints_vs_savepoints" >}})
+for details.
+
 ### Troubleshooting
 
 #### Corrupted in-flight data
@@ -202,7 +212,7 @@ record that it will soon consume from its checkpointed channels.
 Actions described below are a last resort as they will lead to data loss.
 {{< /hint >}}
 In case of the in-flight data corrupted or by another reason when the job should be restored without the in-flight data, 
-it is possible to use  [recover-without-channel-state.checkpoint-id]({{< ref "docs/deployment/config" >}}#execution-checkpointing-recover-without-channel-state-checkpoint) property.
+it is possible to use  [execution.state-recovery.without-channel-state.checkpoint-id]({{< ref "docs/deployment/config" >}}#execution-state-recovery-without-channel-state-checkpoint-id) property.
 This property requires to specify a checkpoint id for which in-flight data will be ignored.
 Do not set this property, unless a corruption inside the persisted in-flight data has lead to an otherwise unrecoverable situation.
 The property can be applied only after the job will be redeployed which means this operation makes sense only if [externalized checkpoint]({{< ref "docs/dev/datastream/fault-tolerance/checkpointing" >}}#enabling-and-configuring-checkpointing) is enabled.

@@ -37,6 +37,7 @@ from pyflink.serializers import BatchedSerializer, PickleSerializer
 from pyflink.table import Table, EnvironmentSettings, Expression, ExplainDetail, \
     Module, ModuleEntry, Schema, ChangelogMode
 from pyflink.table.catalog import Catalog, CatalogDescriptor
+from pyflink.table.model import Model
 from pyflink.table.model_descriptor import ModelDescriptor
 from pyflink.table.compiled_plan import CompiledPlan
 from pyflink.table.plan_reference import PlanReference
@@ -677,17 +678,31 @@ class TableEnvironment(object):
         j_view_name_array = self._j_tenv.listViews()
         return [item for item in j_view_name_array]
 
-    def list_materialized_tables(self) -> List[str]:
+    def list_materialized_tables(self, catalog_name: Optional[str] = None,
+                                 database_name: Optional[str] = None) -> List[str]:
         """
-        Gets the names of all materialized tables available
-        in the current namespace (the current database of the current catalog).
+        Gets the names of all materialized tables available in the given namespace (the given
+        database of the given catalog), or in the current namespace (the current database of
+        the current catalog) if neither is given.
 
-        :return: A list of the names of all registered materialized tables
-        in the current database of the current catalog.
+        :param catalog_name: The name of the catalog. Must be given together with
+                             ``database_name``.
+        :param database_name: The name of the database. Must be given together with
+                              ``catalog_name``.
+        :return: A list of the names of all registered materialized tables in the namespace.
 
         .. versionadded:: 2.2.0
+
+        .. versionchanged:: 2.5.0
+           Added the ``catalog_name`` and ``database_name`` parameters.
         """
-        j_materialized_table_name_array = self._j_tenv.listMaterializedTables()
+        if catalog_name is None and database_name is None:
+            j_materialized_table_name_array = self._j_tenv.listMaterializedTables()
+        elif catalog_name is None or database_name is None:
+            raise ValueError("catalog_name and database_name must be given together.")
+        else:
+            j_materialized_table_name_array = self._j_tenv.listMaterializedTables(
+                catalog_name, database_name)
         return [item for item in j_materialized_table_name_array]
 
     def list_user_defined_functions(self) -> List[str]:
@@ -1247,6 +1262,46 @@ class TableEnvironment(object):
         .. versionadded:: 2.1.0
         """
         self._j_tenv.createModel(model_path, model_descriptor._j_model_descriptor, ignore_if_exists)
+
+    @PublicEvolving()
+    def from_model(self, model_path: Union[str, ModelDescriptor]) -> 'Model':
+        """
+        Gets a registered model or creates an anonymous model from a descriptor.
+
+        A descriptor defines the provider options and input/output schemas directly,
+        without registering a model in the catalog.
+
+        Example:
+        ::
+
+            >>> from pyflink.table import ModelDescriptor, Schema
+            >>> model = t_env.from_model("my_model")
+            >>> input_table = t_env.from_path("src")
+            >>> result_table = model.predict(input_table, ["user_comment"])
+
+        Create an anonymous model:
+        ::
+
+            >>> from pyflink.table import DataTypes
+            >>> descriptor = (ModelDescriptor.for_provider("my-provider")
+            ...     .input_schema(Schema.new_builder()
+            ...                   .column("text", DataTypes.STRING()).build())
+            ...     .output_schema(Schema.new_builder()
+            ...                    .column("label", DataTypes.STRING()).build())
+            ...     .build())
+            >>> model = t_env.from_model(descriptor)
+
+        :param model_path: The path of the registered model, or a descriptor defining
+                           an anonymous model.
+        :return: The requested model instance.
+
+        .. versionadded:: 2.4.0
+        """
+        if isinstance(model_path, ModelDescriptor):
+            j_model = self._j_tenv.fromModel(model_path._j_model_descriptor)
+        else:
+            j_model = self._j_tenv.fromModel(model_path)
+        return Model(j_model)
 
     def create_temporary_model(self,
                                model_path: str,

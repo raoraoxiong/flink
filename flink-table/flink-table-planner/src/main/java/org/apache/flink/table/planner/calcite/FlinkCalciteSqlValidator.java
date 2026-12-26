@@ -34,7 +34,9 @@ import org.apache.flink.table.planner.functions.bridging.BridgingSqlFunction;
 import org.apache.flink.table.planner.plan.FlinkCalciteCatalogReader;
 import org.apache.flink.table.planner.plan.utils.FlinkRexUtil;
 import org.apache.flink.table.planner.utils.ShortcutUtils;
+import org.apache.flink.table.types.inference.StaticArgument;
 import org.apache.flink.table.types.inference.SystemTypeInference;
+import org.apache.flink.table.types.inference.TypeInference;
 import org.apache.flink.table.types.logical.DecimalType;
 
 import org.apache.calcite.plan.RelOptCluster;
@@ -387,6 +389,7 @@ public final class FlinkCalciteSqlValidator extends FlinkSqlParsingValidator {
         final SqlBasicCall call = (SqlBasicCall) node;
         checkNoNamedAndPositionalMixedArgs(call);
         checkDisabledSystemArgs(call);
+        checkArrayAggOrderBy(call);
 
         // Special case for MODEL
         if (node instanceof SqlExplicitModelCall) {
@@ -461,6 +464,26 @@ public final class FlinkCalciteSqlValidator extends FlinkSqlParsingValidator {
     }
 
     /**
+     * Rejects ORDER BY in ARRAY_AGG and JSON_ARRAYAGG, which the runtime functions do not
+     * implement.
+     */
+    private static void checkArrayAggOrderBy(SqlBasicCall call) {
+        if (call.getKind() == SqlKind.ARRAY_AGG
+                && call.getOperandList().stream().anyMatch(SqlNodeList.class::isInstance)) {
+            throw new ValidationException(
+                    "ARRAY_AGG with ORDER BY is not supported. "
+                            + "Remove the ORDER BY clause from the ARRAY_AGG call.");
+        }
+        // JSON_ARRAYAGG(x ORDER BY y) is parsed as JSON_ARRAYAGG(x) WITHIN GROUP (ORDER BY y)
+        if (call.getKind() == SqlKind.WITHIN_GROUP
+                && call.operand(0).getKind() == SqlKind.JSON_ARRAYAGG) {
+            throw new ValidationException(
+                    "JSON_ARRAYAGG with ORDER BY is not supported. "
+                            + "Remove the ORDER BY or WITHIN GROUP clause from the JSON_ARRAYAGG call.");
+        }
+    }
+
+    /**
      * Rejects the implicit PTF system arguments (on_time, uid) for functions that disable them.
      *
      * <p>This must happen before Calcite permutes named arguments, because unknown named arguments
@@ -470,8 +493,11 @@ public final class FlinkCalciteSqlValidator extends FlinkSqlParsingValidator {
      */
     private static void checkDisabledSystemArgs(SqlBasicCall call) {
         final SqlOperator operator = call.getOperator();
-        if (!(operator instanceof BridgingSqlFunction)
-                || !((BridgingSqlFunction) operator).getTypeInference().disableSystemArguments()) {
+        if (!(operator instanceof BridgingSqlFunction)) {
+            return;
+        }
+        final TypeInference typeInference = ((BridgingSqlFunction) operator).getTypeInference();
+        if (!typeInference.disableSystemArguments()) {
             return;
         }
         final Set<String> suppliedArgNames = new HashSet<>();
@@ -483,7 +509,14 @@ public final class FlinkCalciteSqlValidator extends FlinkSqlParsingValidator {
                 }
             }
         }
-        SystemTypeInference.checkNoSystemArguments(true, suppliedArgNames, operator.getName());
+        // A function that disabled the automatic system arguments may still declare an argument
+        // with a reserved name (e.g. SNAPSHOT declares `on_time`); such declared names are allowed.
+        final Set<String> declaredArgNames =
+                typeInference.getStaticArguments().orElse(List.of()).stream()
+                        .map(StaticArgument::getName)
+                        .collect(Collectors.toSet());
+        SystemTypeInference.checkNoSystemArguments(
+                true, suppliedArgNames, declaredArgNames, operator.getName());
     }
 
     @Override

@@ -32,37 +32,31 @@ jobs:
   workspace:
     clean: all
   variables:
-    # Newline-separated git pathspec globs (GitHub Actions "paths-ignore" style); PRs touching only these skip e2e.
-    IGNORE_PATHS: |
-      docs/**
-      **/*.md
-      .idea/**
-      .asf.yaml
-      .editorconfig
-      .git-blame-ignore-revs
-      .gitignore
-      .gitattributes
-      .github/**
+    # e2e runs on the host, so the Maven distribution pre-downloaded in the CI image is not available
+    MAVEN_USER_HOME: $(Pipeline.Workspace)/.m2
+    # IGNORE_PATHS (skip globs for PRs touching only ignored paths) defaults from tools/azure-pipelines/build_properties.sh.
   steps:
-    # Skip e2e test execution if this is a documentation only pull request (master / release builds will still be checked regularly)
+    - template: checkout-single-branch.yml
+    # Skip e2e test execution if this PR touches only ignored paths (master / release builds will still be checked regularly)
     - bash: |
         source ./tools/azure-pipelines/build_properties.sh
         is_ignored_pattern_pullrequest
         if [[ "$?" == 0 ]] ; then
-          echo "##[debug]This is a documentation-only change. Skipping e2e execution."
+          echo "##[debug]PR touches only ignored paths. Skipping e2e execution."
           echo "##vso[task.setvariable variable=skip;]1"
         else
           echo "##[debug]This is a regular CI build. Continuing ..."
           echo "##vso[task.setvariable variable=skip;]0"
         fi
-      displayName: Check if Docs only PR
+      displayName: Check if PR touches only ignored paths
     # free up disk space before running anything caching related. Caching has proven to fail in the past, due to lacking disk space.
     - script: ./tools/ci/free_disk_space.sh
       target: host
       displayName: Free up disk space
+      condition: not(eq(variables['SKIP'], '1'))
     - task: UsePythonVersion@0
       inputs:
-        versionSpec: '3.12'
+        versionSpec: '3.13'
     # Install upstream kubectl so we don't use the agent's FIPS-patched build.
     - bash: |
         set -euo pipefail
@@ -78,6 +72,7 @@ jobs:
     # this may for example happen if a given directory is only used by a subset of tests, which are run in a different 'group'
     - bash: |
         mkdir -p $(MAVEN_CACHE_FOLDER)
+        mkdir -p $(MAVEN_USER_HOME)/wrapper
         mkdir -p $(E2E_CACHE_FOLDER)
         mkdir -p $(E2E_TARBALL_CACHE)
         mkdir -p $(DOCKER_IMAGES_CACHE_FOLDER)
@@ -88,6 +83,13 @@ jobs:
         restoreKeys: $(PIPELINE_START_YEAR) | $(CACHE_FALLBACK_KEY)
         path: $(MAVEN_CACHE_FOLDER)
       displayName: Cache Maven local repo
+      continueOnError: true
+      condition: not(eq(variables['SKIP'], '1'))
+    - task: Cache@2
+      inputs:
+        key: maven-wrapper | .mvn/wrapper/maven-wrapper.properties
+        path: $(MAVEN_USER_HOME)/wrapper
+      displayName: Cache Maven distribution
       continueOnError: true
       condition: not(eq(variables['SKIP'], '1'))
     - task: Cache@2
@@ -136,8 +138,6 @@ jobs:
 
         echo "Installing required software for netty-tcnative"
         sudo apt-get install -y bc libapr1
-        wget -r --no-parent -nd --accept=libssl1.0.0_*ubuntu5.*_amd64.deb http://security.ubuntu.com/ubuntu/pool/main/o/openssl1.0/
-        sudo apt install ./libssl1.0.0_*.deb
       displayName: Prepare E2E run
       condition: not(eq(variables['SKIP'], '1'))
     # e2e only needs the built binary; MVN_LICENSE_CHECK_ARGS="" skips all QA (convergence, license, structural) and the DEBUG shade logging, which run in the license_check job.

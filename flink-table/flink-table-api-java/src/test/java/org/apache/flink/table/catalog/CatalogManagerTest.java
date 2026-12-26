@@ -21,6 +21,7 @@ package org.apache.flink.table.catalog;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.api.config.MaterializedTableConfigOptions;
 import org.apache.flink.table.catalog.exceptions.CatalogException;
 import org.apache.flink.table.catalog.listener.AlterConnectionEvent;
 import org.apache.flink.table.catalog.listener.AlterDatabaseEvent;
@@ -54,6 +55,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.flink.table.catalog.StartMode.StartModeKind.FROM_TIMESTAMP;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -296,6 +298,28 @@ class CatalogManagerTest {
     }
 
     @Test
+    void testInvalidDefaultStartMode() {
+        final Configuration config = new Configuration();
+        config.set(
+                MaterializedTableConfigOptions.MATERIALIZED_TABLE_DEFAULT_START_MODE,
+                FROM_TIMESTAMP);
+        final CatalogManager.Builder builder =
+                CatalogManagerMocks.preparedCatalogManager()
+                        .catalogStoreHolder(
+                                CatalogStoreHolder.newBuilder()
+                                        .classloader(getClass().getClassLoader())
+                                        .config(config)
+                                        .catalogStore(new GenericInMemoryCatalogStore())
+                                        .build());
+
+        assertThatThrownBy(builder::build)
+                .isInstanceOf(ValidationException.class)
+                .hasMessage(
+                        "Invalid default start mode 'FROM_TIMESTAMP'. "
+                                + "Only parameterless start modes are supported as defaults.");
+    }
+
+    @Test
     public void testModelModificationListener() throws Exception {
         CompletableFuture<CreateModelEvent> createFuture = new CompletableFuture<>();
         CompletableFuture<CreateModelEvent> createTemporaryFuture = new CompletableFuture<>();
@@ -525,6 +549,48 @@ class CatalogManagerTest {
         assertThat(dropTemporaryEvent.isTemporary()).isTrue();
         assertThat(dropTemporaryEvent.ignoreIfNotExists()).isFalse();
         assertThat(dropTemporaryEvent.identifier().getObjectName()).isEqualTo("conn2");
+    }
+
+    @Test
+    void testGetResolvedConnection() throws Exception {
+        CatalogManager catalogManager = createCatalogManager(null);
+        ObjectIdentifier identifier =
+                ObjectIdentifier.of(
+                        catalogManager.getCurrentCatalog(),
+                        catalogManager.getCurrentDatabase(),
+                        "connection");
+        catalogManager
+                .getCatalog(catalogManager.getCurrentCatalog())
+                .orElseThrow()
+                .createConnection(
+                        identifier.toObjectPath(),
+                        CatalogConnection.of(Map.of("endpoint", "permanent"), null),
+                        false);
+        catalogManager.createTemporaryConnection(
+                SensitiveConnection.of(Map.of("type", "default", "endpoint", "temporary"), null),
+                identifier,
+                false);
+
+        ContextResolvedConnection temporaryConnection =
+                catalogManager.getResolvedConnection(identifier).orElseThrow();
+        assertThat(temporaryConnection.isTemporary()).isTrue();
+        assertThat(temporaryConnection.getConnection().getOptions())
+                .containsEntry("endpoint", "temporary");
+
+        catalogManager.dropTemporaryConnection(identifier, false);
+
+        ContextResolvedConnection permanentConnection =
+                catalogManager.getResolvedConnection(identifier).orElseThrow();
+        assertThat(permanentConnection.isTemporary()).isFalse();
+        assertThat(permanentConnection.getConnection().getOptions())
+                .containsEntry("endpoint", "permanent");
+        assertThat(
+                        catalogManager.getResolvedConnection(
+                                ObjectIdentifier.of(
+                                        catalogManager.getCurrentCatalog(),
+                                        catalogManager.getCurrentDatabase(),
+                                        "missing")))
+                .isEmpty();
     }
 
     @Test

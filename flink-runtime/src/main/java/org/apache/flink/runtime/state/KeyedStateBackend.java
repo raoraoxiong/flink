@@ -44,12 +44,30 @@ public interface KeyedStateBackend<K>
     void setCurrentKey(K newKey);
 
     /**
+     * Restores the key context for a state request rather than selecting a key for another input
+     * record. Backends with record-triggered maintenance should override this method to avoid
+     * running that maintenance for the request.
+     */
+    default void setCurrentKeyForStateAccess(K newKey) {
+        setCurrentKey(newKey);
+    }
+
+    /**
      * @return Current key.
      */
     K getCurrentKey();
 
     /** Act as a fast path for {@link #setCurrentKey} when the key group is known. */
     void setCurrentKeyAndKeyGroup(K newKey, int newKeyGroupIndex);
+
+    /**
+     * Moves to the next key of a key-sorted input. Unlike {@link #setCurrentKey}, it must never go
+     * back to a key that was current before. Backends that do not depend on the key order treat it
+     * as {@link #setCurrentKey}.
+     */
+    default void moveToNextKey(K newKey) {
+        setCurrentKey(newKey);
+    }
 
     /**
      * @return Serializer of the key.

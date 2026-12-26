@@ -33,6 +33,7 @@ import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.DeploymentOptions;
 import org.apache.flink.configuration.HighAvailabilityOptions;
+import org.apache.flink.configuration.JobManagerOptions;
 import org.apache.flink.configuration.PipelineOptions;
 import org.apache.flink.configuration.ThreadDumpMode;
 import org.apache.flink.configuration.WebOptions;
@@ -494,6 +495,7 @@ public abstract class Dispatcher extends FencedRpcEndpoint<DispatcherId>
         } else {
             // Session Mode
             recoverApplicationsAndJobsInSessionMode();
+            recoverSingleJobApplicationsFromJobResultStore();
         }
 
         checkState(recoveredDirtyJobResultsByApplicationId.isEmpty());
@@ -657,37 +659,18 @@ public abstract class Dispatcher extends FencedRpcEndpoint<DispatcherId>
 
     private void startApplicationCleanup(ApplicationResult applicationResult) {
         ApplicationID applicationId = applicationResult.getApplicationId();
-        ApplicationState applicationState = applicationResult.getApplicationState();
 
-        Map<JobID, ExecutionGraphInfo> jobs = new HashMap<>();
         Collection<JobResult> dirtyJobResults =
                 recoveredDirtyJobResultsByApplicationId.remove(applicationId);
-        if (dirtyJobResults != null) {
-            for (JobResult jobResult : dirtyJobResults) {
-                JobID jobId = jobResult.getJobId();
-                ExecutionGraphInfo executionGraphInfo =
-                        new ExecutionGraphInfo(
-                                ArchivedExecutionGraph.createSparseArchivedExecutionGraph(
-                                        jobResult, -1));
-                jobs.put(jobId, executionGraphInfo);
-
-                runJobWithCleanupRunner(jobResult, false);
-            }
+        if (dirtyJobResults == null) {
+            dirtyJobResults = Collections.emptyList();
+        }
+        for (JobResult jobResult : dirtyJobResults) {
+            runJobWithCleanupRunner(jobResult, false);
         }
 
-        long[] stateTimestamps = new long[ApplicationState.values().length];
-        stateTimestamps[ApplicationState.CREATED.ordinal()] = applicationResult.getStartTime();
-        stateTimestamps[applicationState.ordinal()] = applicationResult.getEndTime();
-
         ArchivedApplication sparseArchivedApplication =
-                new ArchivedApplication(
-                        applicationId,
-                        applicationResult.getApplicationName(),
-                        applicationState,
-                        stateTimestamps,
-                        jobs,
-                        Collections.emptyList());
-
+                createSparseArchivedApplication(applicationResult, dirtyJobResults);
         writeToArchivedApplicationStore(sparseArchivedApplication);
 
         // the dirty result already exists
@@ -695,7 +678,33 @@ public abstract class Dispatcher extends FencedRpcEndpoint<DispatcherId>
         applicationCreateDirtyResultFutures.put(applicationId, FutureUtils.completedVoidFuture());
         applicationTerminationFutures.put(applicationId, new CompletableFuture<>());
 
-        removeApplication(applicationId, jobs.keySet());
+        removeApplication(applicationId, sparseArchivedApplication.getJobs().keySet());
+    }
+
+    private static ArchivedApplication createSparseArchivedApplication(
+            ApplicationResult applicationResult, Collection<JobResult> dirtyJobResults) {
+        ApplicationState applicationState = applicationResult.getApplicationState();
+
+        Map<JobID, ExecutionGraphInfo> jobs = new HashMap<>();
+        for (JobResult jobResult : dirtyJobResults) {
+            jobs.put(
+                    jobResult.getJobId(),
+                    new ExecutionGraphInfo(
+                            ArchivedExecutionGraph.createSparseArchivedExecutionGraph(
+                                    jobResult, -1)));
+        }
+
+        long[] stateTimestamps = new long[ApplicationState.values().length];
+        stateTimestamps[ApplicationState.CREATED.ordinal()] = applicationResult.getStartTime();
+        stateTimestamps[applicationState.ordinal()] = applicationResult.getEndTime();
+
+        return new ArchivedApplication(
+                applicationResult.getApplicationId(),
+                applicationResult.getApplicationName(),
+                applicationState,
+                stateTimestamps,
+                jobs,
+                Collections.emptyList());
     }
 
     private void recoverApplicationsAndJobsInSessionMode() {
@@ -726,6 +735,64 @@ public abstract class Dispatcher extends FencedRpcEndpoint<DispatcherId>
                 jobIterator.remove();
                 suspendedJobIdsByApplicationId.remove(applicationId);
             }
+        }
+    }
+
+    /**
+     * Attempt the termination of the {@link SingleJobApplication}s only having a dirty job result
+     * entry. In case of leader change crashed after writing to {@link JobResultStore} but before
+     * writing to {@link ApplicationResultStore}.
+     */
+    private void recoverSingleJobApplicationsFromJobResultStore() throws Exception {
+        for (ApplicationID applicationId :
+                new ArrayList<>(recoveredDirtyJobResultsByApplicationId.keySet())) {
+            final Collection<JobResult> dirtyJobResults =
+                    recoveredDirtyJobResultsByApplicationId.get(applicationId);
+            if (dirtyJobResults.size() != 1) {
+                continue;
+            }
+            final JobResult jobResult = dirtyJobResults.iterator().next();
+            final Optional<JobStatus> jobStatus = jobResult.getJobStatus();
+            if (!jobStatus.isPresent()) {
+                log.warn(
+                        "The dirty result of the job {} has no job status. Cannot complete its application {}.",
+                        jobResult.getJobId(),
+                        applicationId);
+                continue;
+            }
+
+            final ApplicationResult applicationResult =
+                    new ApplicationResult.Builder()
+                            .applicationId(applicationId)
+                            .applicationState(ApplicationState.fromJobStatus(jobStatus.get()))
+                            .applicationName(jobResult.getJobName())
+                            .startTime(jobResult.getStartTime())
+                            .endTime(jobResult.getEndTime())
+                            .build();
+            log.info(
+                    "The application {} of the terminated job {} has no result entry. Completing the application as {}.",
+                    applicationId,
+                    jobResult.getJobId(),
+                    applicationResult.getApplicationState());
+
+            // the JobManager may have failed before it archived the application to the history
+            // server; an existing archive is not overwritten
+            historyServerArchivist
+                    .archiveApplication(
+                            createSparseArchivedApplication(applicationResult, dirtyJobResults))
+                    .exceptionally(
+                            throwable -> {
+                                log.info(
+                                        "Could not archive completed application ({}) to the history server.",
+                                        applicationId,
+                                        throwable);
+                                return null;
+                            })
+                    .get();
+            applicationResultStore
+                    .createDirtyResultAsync(new ApplicationResultEntry(applicationResult))
+                    .get();
+            startApplicationCleanup(applicationResult);
         }
     }
 
@@ -1594,15 +1661,10 @@ public abstract class Dispatcher extends FencedRpcEndpoint<DispatcherId>
                         resourceManagerGateway ->
                                 resourceManagerGateway.requestResourceOverview(timeout));
 
-        final List<CompletableFuture<Optional<JobStatus>>> optionalJobInformation =
-                queryJobMastersForInformation(
-                        jobManagerRunner -> jobManagerRunner.requestJobStatus(timeout));
-
-        CompletableFuture<Collection<Optional<JobStatus>>> allOptionalJobsFuture =
-                FutureUtils.combineAll(optionalJobInformation);
-
         CompletableFuture<Collection<JobStatus>> allJobsFuture =
-                allOptionalJobsFuture.thenApply(this::flattenOptionalCollection);
+                FutureUtils.combineAll(
+                        queryJobMastersForInformation(
+                                jobManagerRunner -> jobManagerRunner.requestJobStatus(timeout)));
 
         final JobsOverview completedJobsOverview = getCompletedJobsOverview();
 
@@ -1627,15 +1689,10 @@ public abstract class Dispatcher extends FencedRpcEndpoint<DispatcherId>
 
     @Override
     public CompletableFuture<MultipleJobsDetails> requestMultipleJobDetails(Duration timeout) {
-        List<CompletableFuture<Optional<JobDetails>>> individualOptionalJobDetails =
-                queryJobMastersForInformation(
-                        jobManagerRunner -> jobManagerRunner.requestJobDetails(timeout));
-
-        CompletableFuture<Collection<Optional<JobDetails>>> optionalCombinedJobDetails =
-                FutureUtils.combineAll(individualOptionalJobDetails);
-
         CompletableFuture<Collection<JobDetails>> combinedJobDetails =
-                optionalCombinedJobDetails.thenApply(this::flattenOptionalCollection);
+                FutureUtils.combineAll(
+                        queryJobMastersForInformation(
+                                jobManagerRunner -> jobManagerRunner.requestJobDetails(timeout)));
 
         final Collection<JobDetails> completedJobDetails = getCompletedJobDetails();
 
@@ -2315,7 +2372,9 @@ public abstract class Dispatcher extends FencedRpcEndpoint<DispatcherId>
         // do not create an archive for suspended jobs, as this would eventually lead to
         // multiple archive attempts which we currently do not support
         CompletableFuture<Acknowledge> archiveFuture =
-                archiveExecutionGraphToHistoryServer(executionGraphInfo);
+                shouldArchiveToHistoryServer(terminalJobStatus)
+                        ? archiveExecutionGraphToHistoryServer(executionGraphInfo)
+                        : CompletableFuture.completedFuture(Acknowledge.get());
 
         return archiveFuture.thenCompose(
                 ignored -> registerGloballyTerminatedJobInJobResultStore(executionGraphInfo));
@@ -2413,6 +2472,15 @@ public abstract class Dispatcher extends FencedRpcEndpoint<DispatcherId>
         partialExecutionGraphInfoStore.put(executionGraphInfo.getJobId(), executionGraphInfo);
     }
 
+    /**
+     * Checks whether a job that reached the given globally terminal state should be archived to the
+     * history server, honoring {@link JobManagerOptions#ARCHIVE_ON_FAILED_JOBS_ONLY}.
+     */
+    private boolean shouldArchiveToHistoryServer(JobStatus terminalJobStatus) {
+        return terminalJobStatus == JobStatus.FAILED
+                || !configuration.get(JobManagerOptions.ARCHIVE_ON_FAILED_JOBS_ONLY);
+    }
+
     private CompletableFuture<Acknowledge> archiveExecutionGraphToHistoryServer(
             ExecutionGraphInfo executionGraphInfo) {
 
@@ -2479,28 +2547,30 @@ public abstract class Dispatcher extends FencedRpcEndpoint<DispatcherId>
                 .thenCompose(Function.identity());
     }
 
-    private <T> List<T> flattenOptionalCollection(Collection<Optional<T>> optionalCollection) {
-        return optionalCollection.stream()
-                .filter(Optional::isPresent)
-                .map(Optional::get)
-                .collect(Collectors.toList());
-    }
-
     @Nonnull
-    private <T> List<CompletableFuture<Optional<T>>> queryJobMastersForInformation(
+    private <T> List<CompletableFuture<T>> queryJobMastersForInformation(
             Function<JobManagerRunner, CompletableFuture<T>> queryFunction) {
 
-        List<CompletableFuture<Optional<T>>> optionalJobInformation =
+        List<CompletableFuture<T>> jobInformation =
                 new ArrayList<>(jobManagerRunnerRegistry.size());
 
         for (JobManagerRunner job : jobManagerRunnerRegistry.getJobManagerRunners()) {
-            final CompletableFuture<Optional<T>> queryResult =
+            final CompletableFuture<T> queryResult =
                     queryFunction
                             .apply(job)
-                            .handle((T value, Throwable t) -> Optional.ofNullable(value));
-            optionalJobInformation.add(queryResult);
+                            .exceptionally(
+                                    throwable -> {
+                                        throw new CompletionException(
+                                                new FlinkException(
+                                                        String.format(
+                                                                "Could not retrieve information about job %s from its JobMaster.",
+                                                                job.getJobID()),
+                                                        ExceptionUtils.stripCompletionException(
+                                                                throwable)));
+                                    });
+            jobInformation.add(queryResult);
         }
-        return optionalJobInformation;
+        return jobInformation;
     }
 
     private CompletableFuture<Void> waitForTerminatingJob(

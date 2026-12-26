@@ -141,6 +141,9 @@ public class SqlNodeConverters {
 
     private static void registerConnectionConverters() {
         register(new SqlCreateConnectionConverter());
+        register(new SqlDescribeConnectionConverter());
+        register(new SqlShowConnectionsConverter());
+        register(new SqlShowCreateConnectionConverter());
     }
 
     private static void registerMaterializedTableConverters() {

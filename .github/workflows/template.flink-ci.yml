@@ -70,9 +70,9 @@ env:
 jobs:
   compile:
     name: "Compile"
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     container:
-      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_jammy
+      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_3916_resolute_v3
       # --init makes the process in the container being started as an init process which will clean up any daemon processes during shutdown
       # --privileged allows writing coredumps in docker (FLINK-16973)
       options: --init --privileged
@@ -107,7 +107,7 @@ jobs:
         timeout-minutes: ${{ fromJSON(env.GHA_JOB_TIMEOUT) }}
         with:
           working_directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
-          maven-parameters: "-T 1C test-compile -Dflink.markBundledAsOptional=false -Dfast"
+          maven-parameters: "-T 1C test-compile -Dflink.markBundledAsOptional=false -Dfast -Dmaven.source.skip=true"
           env: "${{ inputs.environment }}"
 
       - name: "Collect build artifacts"
@@ -136,9 +136,10 @@ jobs:
   packaging:
     name: "Test packaging/licensing"
     needs: compile
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
     container:
-      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_jammy
+      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_3916_resolute_v3
       # --init makes the process in the container being started as an init process which will clean up any daemon processes during shutdown
       # --privileged allows writing coredumps in docker (FLINK-16973)
       options: --init --privileged
@@ -189,9 +190,9 @@ jobs:
   test:
     name: "Test (module: ${{ matrix.module }})"
     needs: compile
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     container:
-      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_jammy
+      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_3916_resolute_v3
       # --init makes the process in the container being started as an init process which will clean up any daemon processes during shutdown
       # --privileged allows writing coredumps in docker (FLINK-16973)
       options: --init --privileged
@@ -242,11 +243,7 @@ jobs:
         if: matrix.module == 'python'
         uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
-
-      - name: "Install Python header files"
-        if: matrix.module == 'python'
-        run: sudo apt-get update && sudo apt-get -y install python3-dev
+          python-version: '3.13'
 
       - name: "Set coredump pattern"
         working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
@@ -265,7 +262,7 @@ jobs:
 
       - name: "Try loading Docker images from Cache"
         id: docker-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ env.DOCKER_IMAGES_CACHE_FOLDER }}
           key: ${{ matrix.module }}-docker-${{ runner.os }}-${{ hashFiles('**/cache_docker_images.sh', '**/flink-test-utils-parent/**/DockerImageVersions.java') }}
@@ -345,7 +342,7 @@ jobs:
     name: "E2E (group ${{ matrix.group }})"
     needs: compile
     # the end to end tests are not executed in Flink's CI Docker container due to problems when running Docker-in-Docker
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 310
     env:
       # timeout in minutes - this environment variable is required by uploading_watchdog.sh
@@ -391,19 +388,15 @@ jobs:
       - name: "Setup python"
         uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+            python-version: '3.13'
 
       - name: "Install missing packages"
         run: sudo apt-get install -y net-tools zip &&
              curl -sSL -o kubectl "https://dl.k8s.io/release/$(curl -sSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" &&
              sudo install -m 0755 kubectl /usr/local/bin/kubectl
 
-      # netty-tcnative requires OpenSSL v1.0.0
-      - name: "Install OpenSSL"
-        run: |
-          sudo apt-get install -y bc libapr1
-          wget -r --no-parent -nd --accept=libssl1.0.0_*ubuntu5.*_amd64.deb http://security.ubuntu.com/ubuntu/pool/main/o/openssl1.0/
-          sudo apt install ./libssl1.0.0_*.deb
+      - name: "Install required software for netty-tcnative"
+        run: sudo apt-get install -y bc libapr1
 
       - name: "Download build artifacts from compile job"
         uses: actions/download-artifact@v8
@@ -422,14 +415,21 @@ jobs:
           mkdir -p ${{ env.E2E_TARBALL_CACHE }}
           mkdir -p ${{ env.DOCKER_IMAGES_CACHE_FOLDER }}
 
+      # e2e runs on the host, so the Maven distribution pre-downloaded in the CI image is not available
+      - name: "Load Maven distribution from Cache"
+        uses: actions/cache@v6
+        with:
+          path: ~/.m2/wrapper
+          key: maven-wrapper-${{ runner.os }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
+
       - name: "Load E2E files from Cache"
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ env.E2E_CACHE_FOLDER }}
           key: e2e-cache-${{ matrix.group }}-${{ hashFiles('**/flink-end-to-end-tests/**/*.java', '!**/avro/**') }}
 
       - name: "Load E2E artifacts from Cache"
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ env.E2E_TARBALL_CACHE }}
           key: e2e-artifact-cache-${{ matrix.group }}-${{ hashFiles('**/flink-end-to-end-tests/**/*.sh') }}
@@ -437,7 +437,7 @@ jobs:
 
       - name: "Try loading Docker images from Cache"
         id: docker-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ env.DOCKER_IMAGES_CACHE_FOLDER }}
           key: e2e-${{ matrix.group }}-docker-${{ runner.os }}-${{ hashFiles('**/cache_docker_images.sh', '**/flink-test-utils-parent/**/DockerImageVersions.java') }}

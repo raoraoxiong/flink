@@ -26,7 +26,7 @@ under the License.
 	<parent>
 		<groupId>org.apache.flink</groupId>
 		<artifactId>flink-parent</artifactId>
-		<version>2.4-SNAPSHOT</version>
+		<version>2.5-SNAPSHOT</version>
 	</parent>
 
 	<artifactId>flink-python</artifactId>
@@ -38,6 +38,7 @@ under the License.
 		<!-- Override Beam's optional transitive with a version that fixes CVE-2026-45292. -->
 		<opentelemetry.bundled.version>1.62.0</opentelemetry.bundled.version>
 		
+		<!-- Arrow Java is released from apache/arrow-java and is not version-aligned with pyarrow. -->
 		<arrow.version>19.0.0</arrow.version>
 		<surefire.module.config><!--
 			CommonTestUtils#setEnv
@@ -154,7 +155,7 @@ under the License.
 		<dependency>
 			<groupId>com.alibaba</groupId>
 			<artifactId>pemja</artifactId>
-			<version>0.5.7</version>
+			<version>0.6.3</version>
 			<optional>${flink.markBundledAsOptional}</optional>
 		</dependency>
 
@@ -697,6 +698,14 @@ under the License.
 							</artifactSet>
 							<filters>
 								<filter>
+									<!-- The parts of netty-tcnative's NOTICE and licenses that apply are in this module's NOTICE and licenses directory. -->
+									<artifact>org.apache.beam:beam-vendor-grpc-*</artifact>
+									<excludes>
+										<exclude>META-INF/NOTICE.txt</exclude>
+										<exclude>META-INF/license/**</exclude>
+									</excludes>
+								</filter>
+								<filter>
 									<artifact>org.apache.beam:beam-sdks-java-core</artifact>
 									<excludes>
 										<exclude>org/apache/beam/repackaged/core/org/antlr/**
@@ -870,21 +879,17 @@ under the License.
 				</executions>
 			</plugin>
 			<plugin>
-				<groupId>com.github.os72</groupId>
-				<artifactId>protoc-jar-maven-plugin</artifactId>
-				<version>3.11.4</version>
+				<groupId>io.github.ascopes</groupId>
+				<artifactId>protobuf-maven-plugin</artifactId>
 				<executions>
 					<execution>
-						<phase>generate-sources</phase>
 						<goals>
-							<goal>run</goal>
+							<goal>generate</goal>
 						</goals>
 						<configuration>
-							<protocArtifact>com.google.protobuf:protoc:${protoc.version}
-							</protocArtifact>
-							<inputDirectories>
-								<include>pyflink/proto</include>
-							</inputDirectories>
+							<sourceDirectories>
+								<sourceDirectory>${project.basedir}/pyflink/proto</sourceDirectory>
+							</sourceDirectories>
 						</configuration>
 					</execution>
 				</executions>

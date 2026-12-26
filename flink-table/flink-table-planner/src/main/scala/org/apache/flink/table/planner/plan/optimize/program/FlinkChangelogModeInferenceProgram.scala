@@ -37,17 +37,20 @@ import org.apache.flink.table.planner.plan.schema.TableSourceTable
 import org.apache.flink.table.planner.plan.utils._
 import org.apache.flink.table.planner.plan.utils.RankProcessStrategy.{AppendFastStrategy, RetractStrategy, UpdateFastStrategy}
 import org.apache.flink.table.planner.sinks.DataStreamTableSink
-import org.apache.flink.table.planner.utils.{JavaScalaConversionUtil, ShortcutUtils}
+import org.apache.flink.table.planner.utils.ShortcutUtils
 import org.apache.flink.table.planner.utils.ShortcutUtils.unwrapTableConfig
 import org.apache.flink.table.runtime.operators.join.FlinkJoinType
 import org.apache.flink.table.types.inference.{StaticArgument, StaticArgumentTrait}
 import org.apache.flink.types.RowKind
 
 import org.apache.calcite.linq4j.Ord
+import org.apache.calcite.plan.RelOptUtil
 import org.apache.calcite.rel.RelNode
 import org.apache.calcite.rel.core.JoinRelType
-import org.apache.calcite.rex.RexCall
+import org.apache.calcite.rex.{RexCall, RexProgramBuilder}
 import org.apache.calcite.util.ImmutableBitSet
+
+import java.util.EnumSet
 
 import scala.collection.JavaConversions._
 
@@ -282,7 +285,7 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
         val providedTrait = ModifyKindSetTrait.INSERT_ONLY
         createNewNode(rel, children, providedTrait, requiredTrait, requester)
 
-      case rank: StreamPhysicalRank if RankUtil.isDeduplication(rank) =>
+      case rank: StreamPhysicalRank if RankUtil.isDeduplicationOnTimeAttribute(rank) =>
         val children = visitChildren(rel, ModifyKindSetTrait.ALL_CHANGES)
         val tableConfig = unwrapTableConfig(rank)
 
@@ -304,7 +307,7 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
 
         createNewNode(rel, children, providedTrait, requiredTrait, requester)
 
-      case rank: StreamPhysicalRank if !RankUtil.isDeduplication(rank) =>
+      case rank: StreamPhysicalRank =>
         // Rank supports consuming all changes
         val children = visitChildren(rel, ModifyKindSetTrait.ALL_CHANGES)
         createNewNode(rel, children, ModifyKindSetTrait.ALL_CHANGES, requiredTrait, requester)
@@ -640,13 +643,22 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
      *   the node who should satisfy the requiredTrait
      * @param requiredUpdateTrait
      *   the required UpdateKindTrait
+     * @param consumerIgnoresRetractions
+     *   true if the node feeds a function that ignores retractions (see
+     *   [[StaticArgumentTrait.IGNORE_RETRACTIONS]]) only through operators that handle each row on
+     *   its own (see [[canPushDropBelow]]). A Calc that filters on non-key columns may then provide
+     *   ONLY_UPDATE_AFTER, which it normally refuses (see FLINK-9528): an update that leaves the
+     *   filter needs an UPDATE_BEFORE to retract the old row, but the function never retracts rows,
+     *   and the delete-kind pass drops all UPDATE_BEFORE and DELETE rows below the Calc anyway (see
+     *   `dropRetractions`).
      * @return
      *   A converted node which satisfies required traits by input nodes of current node. Or None if
      *   required traits cannot be satisfied.
      */
     def visit(
         rel: StreamPhysicalRel,
-        requiredUpdateTrait: UpdateKindTrait): Option[StreamPhysicalRel] =
+        requiredUpdateTrait: UpdateKindTrait,
+        consumerIgnoresRetractions: Boolean = false): Option[StreamPhysicalRel] =
       rel match {
         case sink: StreamPhysicalSink =>
           val sinkRequiredTraits = inferSinkRequiredTraits(sink)
@@ -801,7 +813,7 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
         case calc: StreamPhysicalCalcBase =>
           if (
             requiredUpdateTrait == UpdateKindTrait.ONLY_UPDATE_AFTER &&
-            isNonUpsertKeyCondition(calc)
+            isNonUpsertKeyCondition(calc) && !consumerIgnoresRetractions
           ) {
             // we don't expect filter to satisfy ONLY_UPDATE_AFTER update kind,
             // to solve the bad case like a single 'cnt < 10' condition after aggregation.
@@ -809,7 +821,7 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
             None
           } else {
             // otherwise, forward UpdateKind requirement
-            visitChildren(rel, requiredUpdateTrait) match {
+            visitChildren(rel, requiredUpdateTrait, consumerIgnoresRetractions) match {
               case None => None
               case Some(children) =>
                 val childTrait = children.head.getTraitSet.getTrait(UpdateKindTraitDef.INSTANCE)
@@ -817,13 +829,20 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
             }
           }
 
+        case lookupJoin: StreamPhysicalLookupJoin
+            if requiredUpdateTrait == UpdateKindTrait.ONLY_UPDATE_AFTER &&
+              isNonUpsertKeyLookupCondition(lookupJoin) =>
+          None
+
         case _: StreamPhysicalCorrelateBase | _: StreamPhysicalLookupJoin |
             _: StreamPhysicalExchange | _: StreamPhysicalExpand |
             _: StreamPhysicalMiniBatchAssigner | _: StreamPhysicalWatermarkAssigner |
             _: StreamPhysicalWindowTableFunction | _: StreamPhysicalMLPredictTableFunction |
             _: StreamPhysicalVectorSearchTableFunction =>
-          // transparent forward requiredTrait to children
-          visitChildren(rel, requiredUpdateTrait) match {
+          // transparent forward requiredTrait to children. The flag stops where the delete-kind
+          // pass stops moving the drop down.
+          val childConsumerIgnoresRetractions = consumerIgnoresRetractions && canPushDropBelow(rel)
+          visitChildren(rel, requiredUpdateTrait, childConsumerIgnoresRetractions) match {
             case None => None
             case Some(children) =>
               val childTrait = children.head.getTraitSet.getTrait(UpdateKindTraitDef.INSTANCE)
@@ -839,7 +858,7 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
               } else {
                 requiredUpdateTrait
               }
-              this.visit(child, requiredChildTrait)
+              this.visit(child, requiredChildTrait, consumerIgnoresRetractions)
           }.toList
 
           if (children.exists(_.isEmpty)) {
@@ -942,7 +961,13 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
                     } else {
                       UpdateKindTrait.NONE
                     }
-                  this.visit(child, requiredUpdateTrait)
+                  val ignoresRetractions = tableArg.is(StaticArgumentTrait.IGNORE_RETRACTIONS)
+                  // Without set semantics, updating inputs would otherwise require BEFORE_AND_AFTER
+                  if (insertOnlyPtfAcceptsUpserts(process, tableArg, child)) {
+                    visitChildAttemptUpsert(child, ignoresRetractions)
+                  } else {
+                    this.visit(child, requiredUpdateTrait, ignoresRetractions)
+                  }
                 }
             }
             .toList
@@ -966,7 +991,7 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
           val children = multiJoin.getInputs.zipWithIndex.map {
             case (child, childOrdinal) =>
               val physicalChild = child.asInstanceOf[StreamPhysicalRel]
-              val supportOnlyAfter = multiJoin.inputUniqueKeyContainsCommonJoinKey(childOrdinal)
+              val supportOnlyAfter = multiJoin.inputUpsertKeyContainsJoinKey(childOrdinal)
               val inputModifyKindSet = getModifyKindSet(physicalChild)
               if (onlyAfterByParent) {
                 if (inputModifyKindSet.contains(ModifyKind.UPDATE) && !supportOnlyAfter) {
@@ -992,11 +1017,27 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
 
       }
 
+    /**
+     * Requests ONLY_UPDATE_AFTER from the child and falls back to BEFORE_AND_AFTER if the child
+     * can't provide upserts, e.g. after a filter on non-key columns.
+     */
+    private def visitChildAttemptUpsert(
+        child: StreamPhysicalRel,
+        consumerIgnoresRetractions: Boolean): Option[StreamPhysicalRel] = {
+      this
+        .visit(child, UpdateKindTrait.ONLY_UPDATE_AFTER, consumerIgnoresRetractions)
+        .orElse(this.visit(child, UpdateKindTrait.BEFORE_AND_AFTER, consumerIgnoresRetractions))
+    }
+
     private def visitChildren(
         parent: StreamPhysicalRel,
-        requiredChildrenUpdateTrait: UpdateKindTrait): Option[List[StreamPhysicalRel]] = {
+        requiredChildrenUpdateTrait: UpdateKindTrait,
+        consumerIgnoresRetractions: Boolean = false): Option[List[StreamPhysicalRel]] = {
       val newChildren = for (child <- parent.getInputs) yield {
-        this.visit(child.asInstanceOf[StreamPhysicalRel], requiredChildrenUpdateTrait) match {
+        this.visit(
+          child.asInstanceOf[StreamPhysicalRel],
+          requiredChildrenUpdateTrait,
+          consumerIgnoresRetractions) match {
           case None =>
             // return None if one of the children can't satisfy
             return None
@@ -1139,22 +1180,19 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
       val fmq = FlinkRelMetadataQuery.reuseOrCreate(sink.getCluster.getMetadataQuery)
       val changeLogUpsertKeys = fmq.getUpsertKeys(sink.getInput)
       if (sinkDefinedPks.isEmpty) {
-        // A keyless sink can only stay upsert when the input has a real, column-based upsert
-        // key. An empty candidate means "at most one row" (e.g. a global aggregate), not columns
-        // to match on - UpsertKeyUtil.getSmallestKey would otherwise prefer it over a real one.
-        return changeLogUpsertKeys != null && changeLogUpsertKeys.nonEmpty &&
-          !changeLogUpsertKeys.exists(_.isEmpty)
+        return hasNonEmptyUpsertKey(sink.getInput)
       }
       val sinkPks = ImmutableBitSet.of(sinkDefinedPks: _*)
+      val upsertKeys = UpsertKeyUtil.getUpsertKeysUsingEqualColumns(sink.getInput, sinkPks, fmq)
       // if upsert key is null, pk cannot be satisfied, should fall back to beforeAndAfter
-      if (changeLogUpsertKeys == null) {
+      if (upsertKeys == null) {
         return false
       }
       val immutableCols =
         Option.apply(fmq.getImmutableColumns(sink.getInput)).getOrElse(ImmutableBitSet.of())
 
       // when input immutableCols is empty, this degrades to uk.equals(sinkPks)
-      changeLogUpsertKeys.exists(
+      upsertKeys.exists(
         uk => {
           // 1. uk ⊆ sinkPks
           val isSinkPkContainsUk = sinkPks.contains(uk)
@@ -1172,7 +1210,9 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
      *      contain upsertKeys of the input update stream, unless the input is insert only and the
      *      effective conflict strategy is DEDUPLICATE.
      *
-     * Also validates that ON CONFLICT clause is specified when upsert key differs from primary key.
+     * Also validates that an ON CONFLICT clause is specified when the upsert key differs from the
+     * primary key. That applies to every setting that can add the materializer, AUTO and FORCE,
+     * because the materializer is what applies the conflict strategy.
      */
     private def analyzeUpsertMaterializeStrategy(sink: StreamPhysicalSink): Boolean = {
       val tableConfig = unwrapTableConfig(sink)
@@ -1209,13 +1249,26 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
         validateSourcesHaveWatermarks(sink)
       }
 
+      // An ON CONFLICT clause is only meaningful for an upsert sink with a primary key, because
+      // it is rejected for append and retract sinks above.
+      val sinkIsUpsertWithPk = primaryKeys.nonEmpty && !sinkIsAppend && !sinkIsRetract
+
       tableConfig.get(ExecutionConfigOptions.TABLE_EXEC_SINK_UPSERT_MATERIALIZE) match {
-        case UpsertMaterialize.FORCE => primaryKeys.nonEmpty && !sinkIsRetract
+        case UpsertMaterialize.FORCE =>
+          // FORCE adds the materializer, which is what applies the conflict strategy, so an
+          // absent clause is rejected here just as it is under AUTO.
+          if (sinkIsUpsertWithPk) {
+            val upsertKeyDiffersFromPk = !sink.primaryKeysContainsUpsertKey
+            validateOnConflictSpecifiedIfRequired(sink, tableConfig, upsertKeyDiffersFromPk)
+          }
+          primaryKeys.nonEmpty && !sinkIsRetract
+        // NONE removes the materializer, so nothing is left to apply a conflict strategy and the
+        // clause is not required. This is the documented way to opt out of conflict handling.
         case UpsertMaterialize.NONE => false
         case UpsertMaterialize.AUTO =>
           // if the sink is not an UPSERT sink (has no PK, or is an APPEND or RETRACT sink)
           // we don't need to materialize results
-          if (primaryKeys.isEmpty || sinkIsAppend || sinkIsRetract) {
+          if (!sinkIsUpsertWithPk) {
             return false
           }
 
@@ -1375,13 +1428,20 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
                   val inputArg = inputArgs.get(inputIndex)
                   val (tableArg, tableArgCall, modifyKindSet) =
                     extractPtfTableArgComponents(process, child, inputArg)
-                  if (
+                  val consumesUpserts = if (tableArg.is(StaticArgumentTrait.SET_SEMANTIC_TABLE)) {
+                    !ptfRequiresUpdateBefore(tableArg, tableArgCall, child)
+                  } else {
+                    child.getTraitSet.getTrait(
+                      UpdateKindTraitDef.INSTANCE) == UpdateKindTrait.ONLY_UPDATE_AFTER
+                  }
+                  if (tableArg.is(StaticArgumentTrait.IGNORE_RETRACTIONS)) {
+                    dropRetractions(child)
+                  } else if (
                     tableArg.is(StaticArgumentTrait.SUPPORT_UPDATES)
-                    && !ptfRequiresUpdateBefore(tableArg, tableArgCall, child)
+                    && consumesUpserts
                     && !tableArg.is(StaticArgumentTrait.REQUIRE_FULL_DELETE)
                   ) {
-                    this
-                      .visit(child, deleteOnKeyOrNone(modifyKindSet))
+                    visitChild(child, deleteOnKeyOrNone(modifyKindSet))
                       .orElse(this.visit(child, fullDeleteOrNone(modifyKindSet)))
                   } else {
                     this.visit(child, fullDeleteOrNone(modifyKindSet))
@@ -1433,14 +1493,29 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
 
         // if the condition is applied on the upsert key, we can emit whatever the requiredTrait
         // is, because we will filter all records based on the condition that applies to that key
-        case calc: StreamPhysicalCalcBase =>
+        case calc: StreamPhysicalCalc =>
           if (
             requiredTrait == DeleteKindTrait.DELETE_BY_KEY &&
-            isNonUpsertKeyCondition(calc)
+            (isNonUpsertKeyCondition(calc) || !hasOutputUpsertKey(calc))
           ) {
             None
           } else {
             // otherwise, forward DeleteKind requirement
+            visitChildren(rel, requiredTrait) match {
+              case None => None
+              case Some(children) =>
+                val childTrait = children.head.getTraitSet.getTrait(DeleteKindTraitDef.INSTANCE)
+                createNewNode(rel, Some(children), childTrait)
+            }
+          }
+
+        // Unlike StreamPhysicalCalc, other Calc nodes do not skip evaluating non-key expressions
+        // for a delete-by-key tombstone. We are conservative by default and never forward
+        // DELETE_BY_KEY.
+        case _: StreamPhysicalCalcBase =>
+          if (requiredTrait == DeleteKindTrait.DELETE_BY_KEY) {
+            None
+          } else {
             visitChildren(rel, requiredTrait) match {
               case None => None
               case Some(children) =>
@@ -1509,9 +1584,11 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
           // 1. we don't need to produce UPDATE_BEFORE,
           // 2. children can satisfy the required delete trait,
           // 3. the normalize doesn't have filter condition which we'd lose,
-          // 4. we don't use metadata columns
+          // 4. we don't use metadata columns, or the parent doesn't require full deletes
           // we can skip ChangelogNormalize
-          if (!ChangelogNormalizeRequirementResolver.isRequired(normalize)) {
+          if (
+            !ChangelogNormalizeRequirementResolver.isRequired(normalize, requiredTrait.deleteKind)
+          ) {
             visitChildren(normalize, requiredTrait) match {
               case Some(children) =>
                 val input = children.head match {
@@ -1549,7 +1626,7 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
           val children = multiJoin.getInputs.zipWithIndex.map {
             case (child, childOrdinal) =>
               val physicalChild = child.asInstanceOf[StreamPhysicalRel]
-              val supportsDeleteByKey = multiJoin.inputUniqueKeyContainsCommonJoinKey(childOrdinal)
+              val supportsDeleteByKey = multiJoin.inputUpsertKeyContainsJoinKey(childOrdinal)
               val inputModifyKindSet = getModifyKindSet(physicalChild)
               if (supportsDeleteByKey && requiredTrait == DELETE_BY_KEY) {
                 this
@@ -1576,24 +1653,155 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
 
       }
 
+    /**
+     * Like [[visit]], but returns None if the child does not provide exactly the required trait.
+     */
+    private def visitChild(
+        child: StreamPhysicalRel,
+        requiredTrait: DeleteKindTrait): Option[StreamPhysicalRel] = {
+      this
+        .visit(child, requiredTrait)
+        .filter(_.getTraitSet.getTrait(DeleteKindTraitDef.INSTANCE).satisfies(requiredTrait))
+    }
+
     private def visitChildren(
         parent: StreamPhysicalRel,
         requiredChildrenTrait: DeleteKindTrait): Option[List[StreamPhysicalRel]] = {
       val newChildren = for (child <- parent.getInputs) yield {
-        this.visit(child.asInstanceOf[StreamPhysicalRel], requiredChildrenTrait) match {
+        visitChild(child.asInstanceOf[StreamPhysicalRel], requiredChildrenTrait) match {
           case None =>
             // return None if one of the children can't satisfy
             return None
-          case Some(newChild) =>
-            val providedTrait = newChild.getTraitSet.getTrait(DeleteKindTraitDef.INSTANCE)
-            if (!providedTrait.satisfies(requiredChildrenTrait)) {
-              // the provided trait can't satisfy required trait, thus we should return None.
-              return None
-            }
-            newChild
+          case Some(newChild) => newChild
         }
       }
       Some(newChildren.toList)
+    }
+
+    /**
+     * Provides the input of a function that ignores retractions (see
+     * [[StaticArgumentTrait.IGNORE_RETRACTIONS]]).
+     *
+     * Such a function never needs UPDATE_BEFORE or DELETE rows, so a
+     * [[StreamPhysicalChangelogFilter]] that keeps only INSERT and UPDATE_AFTER rows drops them in
+     * front of it. This drop is placed as low as possible, so that the operators between it and the
+     * function also see only INSERT and UPDATE_AFTER rows:
+     * {{{
+     * Source -> ChangelogFilter -> Union -> Calc -> PTF
+     * Source -> ChangelogNormalize -> Join -> ChangelogFilter -> Calc -> PTF
+     * }}}
+     *
+     * The drop moves below operators that handle each row on its own (see [[canPushDropBelow]]) and
+     * stops at the first other operator:
+     *   - A source gets the drop on top of it.
+     *   - A ChangelogNormalize is replaced by the drop, unless it deduplicates
+     *     (table.exec.source.cdc-events-duplicate). A filter pushed into it stays as a Calc above
+     *     the drop.
+     *   - A DropUpdateBefore is replaced by the drop.
+     *   - A stateful operator, like a join or an aggregate, keeps its own requirements on its
+     *     inputs, and the drop goes on top of it.
+     *
+     * This saves the state of a ChangelogNormalize in front of the function, and the input needs no
+     * upsert key. Filters on non-key columns, metadata columns and key-only deletes don't need a
+     * ChangelogNormalize either.
+     */
+    private def dropRetractions(rel: StreamPhysicalRel): Option[StreamPhysicalRel] = rel match {
+      case stateless if canPushDropBelow(stateless) =>
+        val newChildren =
+          stateless.getInputs.map(child => dropRetractions(child.asInstanceOf[StreamPhysicalRel]))
+        val allChildrenConverted = newChildren.forall(_.isDefined)
+        if (allChildrenConverted) {
+          Some(copyWithoutRetractions(stateless, newChildren.flatten.toList))
+        } else {
+          None
+        }
+
+      case normalize: StreamPhysicalChangelogNormalize if !deduplicatesChanges(normalize) =>
+        dropRetractions(removeChangelogNormalize(normalize))
+
+      case dropUpdateBefore: StreamPhysicalDropUpdateBefore =>
+        dropRetractions(dropUpdateBefore.getInput.asInstanceOf[StreamPhysicalRel])
+
+      case _ =>
+        // The drop cannot move below this operator
+        addFilterOnTop(rel)
+    }
+
+    /**
+     * Plans the operator with its own requirements and puts a [[StreamPhysicalChangelogFilter]] on
+     * top of it if it produces retractions. The filter removes all deletes, so the operator may
+     * produce either delete kind.
+     */
+    private def addFilterOnTop(rel: StreamPhysicalRel): Option[StreamPhysicalRel] = {
+      val modifyKindSet = getModifyKindSet(rel)
+      this
+        .visit(rel, deleteOnKeyOrNone(modifyKindSet))
+        .orElse(this.visit(rel, fullDeleteOrNone(modifyKindSet)))
+        .map {
+          converted =>
+            val producesDeletes = getModifyKindSet(converted).contains(ModifyKind.DELETE)
+            val producesUpdateBefore =
+              converted.getTraitSet.getTrait(UpdateKindTraitDef.INSTANCE) == BEFORE_AND_AFTER
+            if (producesDeletes || producesUpdateBefore) {
+              val retractionsFilter = new StreamPhysicalChangelogFilter(
+                converted.getCluster,
+                converted.getTraitSet,
+                converted,
+                EnumSet.of(RowKind.INSERT, RowKind.UPDATE_AFTER))
+              copyWithoutRetractions(retractionsFilter, List(converted))
+            } else {
+              converted
+            }
+        }
+    }
+
+    /** Whether the ChangelogNormalize removes duplicate changes (cdc-events-duplicate). */
+    private def deduplicatesChanges(normalize: StreamPhysicalChangelogNormalize): Boolean =
+      unwrapTableConfig(normalize).get(
+        ExecutionConfigOptions.TABLE_EXEC_SOURCE_CDC_EVENTS_DUPLICATE)
+
+    /**
+     * Copies the node with the changelog traits of an input without UPDATE_BEFORE and DELETE rows.
+     * Every operator between the drop and the function then reports [I, UA], and so does the input
+     * changelog mode the function is created with.
+     */
+    private def copyWithoutRetractions(
+        rel: StreamPhysicalRel,
+        children: List[StreamPhysicalRel]): StreamPhysicalRel = {
+      val withoutDeletes = getModifyKindSet(rel).minus(
+        ModifyKindSet.newBuilder().addContainedKind(ModifyKind.DELETE).build())
+      val traitSet = rel.getTraitSet
+        .plus(new ModifyKindSetTrait(withoutDeletes))
+        .plus(onlyAfterOrNone(withoutDeletes))
+        .plus(DeleteKindTrait.NONE)
+      rel.copy(traitSet, children).asInstanceOf[StreamPhysicalRel]
+    }
+
+    /**
+     * Removes the ChangelogNormalize and the exchange below it, which only partitions its state by
+     * key. A filter condition pushed into the ChangelogNormalize is kept as a Calc, so it still
+     * filters the rows.
+     */
+    private def removeChangelogNormalize(
+        normalize: StreamPhysicalChangelogNormalize): StreamPhysicalRel = {
+      val input = normalize.getInput match {
+        case exchange: StreamPhysicalExchange => exchange.getInput
+        case other => other
+      }
+      if (normalize.filterCondition == null) {
+        input.asInstanceOf[StreamPhysicalRel]
+      } else {
+        val programBuilder = new RexProgramBuilder(input.getRowType, input.getCluster.getRexBuilder)
+        programBuilder.addIdentity()
+        programBuilder.addCondition(normalize.filterCondition)
+        val program = programBuilder.getProgram
+        new StreamPhysicalCalc(
+          input.getCluster,
+          input.getTraitSet,
+          input,
+          program,
+          program.getOutputRowType)
+      }
     }
 
     private def createNewNode(
@@ -1669,7 +1877,8 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
       if (sinkDefinedPks.nonEmpty) {
         val sinkPks = ImmutableBitSet.of(sinkDefinedPks: _*)
         val fmq = FlinkRelMetadataQuery.reuseOrCreate(sink.getCluster.getMetadataQuery)
-        val changeLogUpsertKeys = fmq.getUpsertKeys(sink.getInput)
+        val changeLogUpsertKeys =
+          UpsertKeyUtil.getUpsertKeysUsingEqualColumns(sink.getInput, sinkPks, fmq)
         // if input is UA only, primary key != upsert key (upsert key can be null) we should
         // fallback to beforeAndAfter.
         // Notice: even sink pk(s) contains input upsert key we cannot optimize to UA only,
@@ -1682,6 +1891,47 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
     }
   }
 
+  /**
+   * Whether the drop of retractions can move below the operator (see `dropRetractions`). This holds
+   * if the operator handles each row on its own and keeps no state: it doesn't need the retractions
+   * of its input and creates none of its own, so a function above it that ignores retractions (see
+   * [[StaticArgumentTrait.IGNORE_RETRACTIONS]]) ignores those of its input too.
+   *
+   * The list holds the operators that can appear between such a function and the first other
+   * operator: Calc, Exchange and Union. Expand only appears below aggregates, and MiniBatchAssigner
+   * is added after this program.
+   *
+   * DropUpdateBefore needs no such list: in the update-kind pass, every operator states whether it
+   * needs UPDATE_BEFORE. The delete-kind pass has no requirement for "deletes not needed".
+   */
+  private def canPushDropBelow(rel: RelNode): Boolean = rel match {
+    case _: StreamPhysicalCalcBase | _: StreamPhysicalExchange | _: StreamPhysicalUnion =>
+      true
+    case _ => false
+  }
+
+  /**
+   * Whether this calc's own output still has an upsert key after its projection. A DELETE_BY_KEY
+   * tombstone passed through this calc must still carry a key in its output, otherwise nothing
+   * downstream would know what to delete.
+   *
+   * This method is an extra safety net, in case downstream consumers don't require an upsert key.
+   */
+  private def hasOutputUpsertKey(calc: StreamPhysicalCalcBase): Boolean = {
+    val fmq = FlinkRelMetadataQuery.reuseOrCreate(calc.getCluster.getMetadataQuery)
+    val upsertKeys = fmq.getUpsertKeys(calc)
+    upsertKeys != null && upsertKeys.exists(!_.isEmpty)
+  }
+
+  /** Like a filter, an inner lookup join drops an update that stops matching. */
+  private def isNonUpsertKeyLookupCondition(lookupJoin: StreamPhysicalLookupJoin): Boolean = {
+    val input = lookupJoin.getInput
+    // the looked up row isn't deterministic
+    val inputColumns = ImmutableBitSet.range(input.getRowType.getFieldCount)
+    lookupJoin.joinType == JoinRelType.INNER && lookupJoin.finalRemainingCondition.exists(
+      c => !isOnUpsertKey(input, RelOptUtil.InputFinder.bits(c).intersect(inputColumns)))
+  }
+
   private def isNonUpsertKeyCondition(calc: StreamPhysicalCalcBase): Boolean = {
     val program = calc.getProgram
     if (program.getCondition == null) {
@@ -1689,18 +1939,13 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
     }
 
     val condition = program.expandLocalRef(calc.getProgram.getCondition)
-    val fmq = FlinkRelMetadataQuery.reuseOrCreate(calc.getCluster.getMetadataQuery)
-    val upsertKeys = fmq.getUpsertKeys(calc.getInput())
-    if (upsertKeys == null || upsertKeys.isEmpty) {
-      // there are no upsert keys, so all columns are non-primary key columns
-      true
-    } else {
-      val inputRefIndices =
-        RexNodeExtractor
-          .extractRefInputFields(JavaScalaConversionUtil.toJava(Seq(condition)))
-      val inputRefSet = ImmutableBitSet.of(inputRefIndices: _*)
-      !upsertKeys.stream().anyMatch(uk => uk.contains(inputRefSet))
-    }
+    !isOnUpsertKey(calc.getInput, RelOptUtil.InputFinder.bits(condition))
+  }
+
+  private def isOnUpsertKey(input: RelNode, columns: ImmutableBitSet): Boolean = {
+    val upsertKeys =
+      FlinkRelMetadataQuery.reuseOrCreate(input.getCluster.getMetadataQuery).getUpsertKeys(input)
+    upsertKeys != null && upsertKeys.exists(_.contains(columns))
   }
 
   private def getModifyKindSet(node: RelNode): ModifyKindSet = {
@@ -1758,13 +2003,11 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
           modeBuilder.addContainedKind(RowKind.UPDATE_BEFORE)
         }
     }
-    deleteKindTrait match {
-      case None =>
-      case Some(deleteKindTrait: DeleteKindTrait) =>
-        if (deleteKindTrait == DELETE_BY_KEY) {
-          modeBuilder.keyOnlyDeletes(true)
-        }
+    val keyOnlyDeletes = deleteKindTrait match {
+      case Some(requiredDeleteKind) => requiredDeleteKind == DELETE_BY_KEY
+      case None => givenMode.keyOnlyDeletes()
     }
+    modeBuilder.keyOnlyDeletes(keyOnlyDeletes)
     modeBuilder.build()
   }
 
@@ -1782,6 +2025,35 @@ class FlinkChangelogModeInferenceProgram extends FlinkOptimizeProgram[StreamOpti
     upsertKeys == null || partitionKeys.isEmpty ||
     !upsertKeys.contains(partitionKeys) ||
     tableArg.is(StaticArgumentTrait.REQUIRE_UPDATE_BEFORE)
+  }
+
+  /**
+   * Insert-only PTFs can read upserts (no UPDATE_BEFORE) from a non-partitioned table if
+   *   - the input has an upsert key, so every UPDATE_AFTER can be matched to the row it replaces,
+   *   - or the function ignores retractions, so it never matches an UPDATE_AFTER to a previous row
+   *     and needs no key.
+   */
+  private def insertOnlyPtfAcceptsUpserts(
+      process: StreamPhysicalProcessTableFunction,
+      tableArg: StaticArgument,
+      input: StreamPhysicalRel): Boolean = {
+    val isSetSemantic = tableArg.is(StaticArgumentTrait.SET_SEMANTIC_TABLE)
+    val requiresRetractions = tableArg.is(StaticArgumentTrait.REQUIRE_UPDATE_BEFORE)
+    val isUpdatingInput =
+      tableArg.is(StaticArgumentTrait.SUPPORT_UPDATES) && !getModifyKindSet(input).isInsertOnly
+    val isInsertOnlyOutput = getModifyKindSet(process).isInsertOnly
+    val ignoresRetractions = tableArg.is(StaticArgumentTrait.IGNORE_RETRACTIONS)
+    !isSetSemantic && !requiresRetractions && isUpdatingInput && isInsertOnlyOutput &&
+    (ignoresRetractions || hasNonEmptyUpsertKey(input))
+  }
+
+  /**
+   * An empty upsert key means "at most one row" (e.g. a global aggregate), not a key to match on.
+   */
+  private def hasNonEmptyUpsertKey(input: RelNode): Boolean = {
+    val fmq = FlinkRelMetadataQuery.reuseOrCreate(input.getCluster.getMetadataQuery)
+    val upsertKeys = fmq.getUpsertKeys(input)
+    upsertKeys != null && upsertKeys.nonEmpty && !upsertKeys.exists(_.isEmpty)
   }
 
   private def extractPtfTableArgComponents(

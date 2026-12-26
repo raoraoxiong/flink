@@ -188,19 +188,8 @@ class FlinkRelMdModifiedMonotonicity private extends MetadataHandler[ModifiedMon
 
   def getRelModifiedMonotonicity(rel: Rank, mq: RelMetadataQuery): RelModifiedMonotonicity = {
     rel match {
-      // Only ranks that can be converted to a Deduplicate operator are handled here, mirroring the
-      // pre-FLINK-34702 behavior when a dedicated StreamPhysicalDeduplicate node carried these
-      // invariants. This is the same condition as RankUtil.canConvertToDeduplicate(FlinkLogicalRank):
-      // a Top-1 ROW_NUMBER without rank number output, sorted on a single time attribute. We inline
-      // it rather than calling canConvertToDeduplicate(StreamPhysicalRank) because the latter reads
-      // the ModifyKindSetTrait, which is still undefined at the time this metadata is computed.
-      // Any other rank (multi-column or non-time-attribute ORDER BY, i.e. a real Top-1 Rank that
-      // retracts and re-emits the kept row) falls through to the generic logic below.
-      case physicalRank: StreamPhysicalRank
-          if RankUtil.isDeduplication(rel) &&
-            RankUtil.sortOnTimeAttributeOnly(
-              physicalRank.orderKey,
-              physicalRank.getInput.getRowType) =>
+      // Only Ranks that can be converted to a Deduplicate operator are handled here
+      case physicalRank: StreamPhysicalRank if RankUtil.isDeduplicationOnTimeAttribute(rel) =>
         getPhysicalRankModifiedMonotonicity(physicalRank, mq)
 
       case _ =>
@@ -290,6 +279,24 @@ class FlinkRelMdModifiedMonotonicity private extends MetadataHandler[ModifiedMon
       rel: StreamPhysicalDropUpdateBefore,
       mq: RelMetadataQuery): RelModifiedMonotonicity = {
     getMonotonicity(rel.getInput, mq, rel.getRowType.getFieldCount)
+  }
+
+  /**
+   * If the filter keeps UPDATE_BEFORE rows, the same as for DropUpdateBefore. Otherwise dropping
+   * rows can't change the order of the remaining updates of a key (1, 2, 3, 4 stays ordered, and so
+   * does 1, 3, 4 after a dropped delete), so the monotonicity is known:
+   *   - CONSTANT for an insert-only input, whose rows never change.
+   *   - NOT_MONOTONIC otherwise.
+   */
+  def getRelModifiedMonotonicity(
+      rel: StreamPhysicalChangelogFilter,
+      mq: RelMetadataQuery): RelModifiedMonotonicity = {
+    if (rel.getKeptRowKinds.contains(RowKind.UPDATE_BEFORE)) {
+      getMonotonicity(rel.getInput, mq, rel.getRowType.getFieldCount)
+    } else {
+      val monotonicity = if (allAppend(mq, rel.getInput)) CONSTANT else NOT_MONOTONIC
+      new RelModifiedMonotonicity(Array.fill(rel.getRowType.getFieldCount)(monotonicity))
+    }
   }
 
   def getRelModifiedMonotonicity(

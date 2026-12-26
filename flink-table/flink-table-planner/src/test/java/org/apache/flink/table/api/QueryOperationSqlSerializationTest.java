@@ -71,7 +71,17 @@ public class QueryOperationSqlSerializationTest implements TableTestProgramRunne
                 QueryOperationTestPrograms.WINDOW_AGGREGATE_QUERY_OPERATION,
                 QueryOperationTestPrograms.WINDOW_AGGREGATE_ROWTIME_QUERY_OPERATION,
                 QueryOperationTestPrograms.WINDOW_AGGREGATE_PROCTIME_QUERY_OPERATION,
+                QueryOperationTestPrograms.WINDOW_TVF_TUMBLE_QUERY_OPERATION,
+                QueryOperationTestPrograms.WINDOW_TVF_HOP_QUERY_OPERATION,
+                QueryOperationTestPrograms.WINDOW_TVF_CUMULATE_QUERY_OPERATION,
+                QueryOperationTestPrograms.WINDOW_TVF_SESSION_QUERY_OPERATION,
+                QueryOperationTestPrograms.WINDOW_TVF_SESSION_PARTITION_QUERY_OPERATION,
                 QueryOperationTestPrograms.UNION_ALL_QUERY_OPERATION,
+                QueryOperationTestPrograms.UNION_QUERY_OPERATION,
+                QueryOperationTestPrograms.INTERSECT_QUERY_OPERATION,
+                QueryOperationTestPrograms.INTERSECT_ALL_QUERY_OPERATION,
+                QueryOperationTestPrograms.MINUS_QUERY_OPERATION,
+                QueryOperationTestPrograms.MINUS_ALL_QUERY_OPERATION,
                 QueryOperationTestPrograms.LATERAL_JOIN_QUERY_OPERATION,
                 QueryOperationTestPrograms.SQL_QUERY_OPERATION,
                 QueryOperationTestPrograms.OVER_WINDOW_RANGE,
@@ -86,7 +96,9 @@ public class QueryOperationSqlSerializationTest implements TableTestProgramRunne
                 QueryOperationTestPrograms.INLINE_FUNCTION_SERIALIZATION,
                 QueryOperationTestPrograms.ML_PREDICT_MODEL_API,
                 QueryOperationTestPrograms.ASYNC_ML_PREDICT_MODEL_API,
-                QueryOperationTestPrograms.ASYNC_ML_PREDICT_TABLE_API_MAP_EXPRESSION_CONFIG);
+                QueryOperationTestPrograms.ASYNC_ML_PREDICT_TABLE_API_MAP_EXPRESSION_CONFIG,
+                QueryOperationTestPrograms.SNAPSHOT_INNER_JOIN,
+                QueryOperationTestPrograms.SNAPSHOT_LEFT_JOIN);
     }
 
     @ParameterizedTest

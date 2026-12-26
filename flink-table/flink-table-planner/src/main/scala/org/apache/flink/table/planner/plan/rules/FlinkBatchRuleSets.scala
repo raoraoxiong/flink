@@ -214,11 +214,15 @@ object FlinkBatchRuleSets {
   val PROJECT_RULES: RuleSet = RuleSets.ofList(
     // push a projection past a filter
     CoreRules.PROJECT_FILTER_TRANSPOSE,
+    // push referenced nested-field leaves below a Filter, narrowing the filter's row type
+    ProjectNestedFieldFilterTransposeRule.INSTANCE,
     // push a projection to the children of a non semi/anti join
     // push all expressions to handle the time indicator correctly
     new FlinkProjectJoinTransposeRule(
       PushProjector.ExprCondition.FALSE,
       RelFactories.LOGICAL_BUILDER),
+    // push referenced nested-field leaves of a Join below it, narrowing the join's row type
+    ProjectNestedFieldJoinTransposeRule.INSTANCE,
     // push a projection to the children of a semi/anti Join
     ProjectSemiAntiJoinTransposeRule.INSTANCE,
     // merge projections
@@ -385,8 +389,14 @@ object FlinkBatchRuleSets {
     CalcPythonCorrelateTransposeRule.INSTANCE,
     // Rule that splits java calls from python TableFunction
     PythonCorrelateSplitRule.INSTANCE,
+    PythonCorrelateSplitFunctionKindRule.INSTANCE,
     // merge calc after calc transpose
     FlinkCalcMergeRule.INSTANCE,
+    // Extract after calc merging to preserve shared results, but before Python calc normalization.
+    AsyncCorrelateSplitRule.CORRELATE_SPLIT_ASYNC_SCALAR,
+    AsyncCorrelateSplitRule.CORRELATE_SPLIT_ASYNC_TABLE,
+    // remove the trivial calc that is produced by AsyncCorrelateSplitRule
+    FlinkLogicalCalcRemoveRule.INSTANCE,
     // Rule that splits python ScalarFunctions from java/scala ScalarFunctions
     PythonCalcSplitRule.SPLIT_CONDITION_REX_FIELD,
     PythonCalcSplitRule.SPLIT_PROJECTION_REX_FIELD,
@@ -419,6 +429,8 @@ object FlinkBatchRuleSets {
     AsyncCalcSplitRule.NESTED_SPLIT,
     // Avoid having async calls in multiple projections in a single calc.
     AsyncCalcSplitRule.ONE_PER_CALC_SPLIT,
+    // Restores Python calc projection order after async calc splitting.
+    PythonCalcSplitRule.REORDER_PROJECT,
     // remove output of rank number when it is not used by successor calc
     RedundantRankNumberColumnRemoveRule.INSTANCE,
     // Rewrites a join over a LATERAL SNAPSHOT table function call into a dedicated
@@ -442,6 +454,7 @@ object FlinkBatchRuleSets {
     BatchPhysicalCalcRule.INSTANCE,
     BatchPhysicalPythonCalcRule.INSTANCE,
     BatchPhysicalPythonAsyncCalcRule.INSTANCE,
+    BatchPhysicalAsyncCalcRule.INSTANCE,
     // union
     BatchPhysicalUnionRule.INSTANCE,
     // sort
@@ -486,6 +499,7 @@ object FlinkBatchRuleSets {
     BatchPhysicalConstantTableFunctionScanRule.INSTANCE,
     BatchPhysicalCorrelateRule.INSTANCE,
     BatchPhysicalPythonCorrelateRule.INSTANCE,
+    BatchPhysicalAsyncCorrelateRule.INSTANCE,
     // sink
     BatchPhysicalSinkRule.INSTANCE,
     BatchPhysicalLegacySinkRule.INSTANCE,

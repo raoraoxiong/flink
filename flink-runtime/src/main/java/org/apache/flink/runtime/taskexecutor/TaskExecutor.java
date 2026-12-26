@@ -21,6 +21,7 @@ package org.apache.flink.runtime.taskexecutor;
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.api.common.ApplicationID;
 import org.apache.flink.api.common.JobID;
+import org.apache.flink.api.common.state.RegionalCheckpointInfo;
 import org.apache.flink.configuration.BatchExecutionOptions;
 import org.apache.flink.configuration.ClusterOptions;
 import org.apache.flink.configuration.Configuration;
@@ -35,6 +36,7 @@ import org.apache.flink.runtime.blob.TransientBlobService;
 import org.apache.flink.runtime.checkpoint.CheckpointException;
 import org.apache.flink.runtime.checkpoint.CheckpointFailureReason;
 import org.apache.flink.runtime.checkpoint.CheckpointOptions;
+import org.apache.flink.runtime.checkpoint.CheckpointStoreUtil;
 import org.apache.flink.runtime.checkpoint.JobManagerTaskRestore;
 import org.apache.flink.runtime.checkpoint.filemerging.FileMergingSnapshotManager;
 import org.apache.flink.runtime.clusterframework.types.AllocationID;
@@ -87,9 +89,6 @@ import org.apache.flink.runtime.metrics.groups.TaskManagerMetricGroup;
 import org.apache.flink.runtime.metrics.groups.TaskMetricGroup;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
 import org.apache.flink.runtime.operators.coordination.TaskNotRunningException;
-import org.apache.flink.runtime.query.KvStateClientProxy;
-import org.apache.flink.runtime.query.KvStateRegistry;
-import org.apache.flink.runtime.query.KvStateServer;
 import org.apache.flink.runtime.registration.RegistrationConnectionListener;
 import org.apache.flink.runtime.resourcemanager.ResourceManagerGateway;
 import org.apache.flink.runtime.resourcemanager.ResourceManagerId;
@@ -124,7 +123,6 @@ import org.apache.flink.runtime.taskexecutor.exceptions.TaskSubmissionException;
 import org.apache.flink.runtime.taskexecutor.rpc.RpcCheckpointResponder;
 import org.apache.flink.runtime.taskexecutor.rpc.RpcGlobalAggregateManager;
 import org.apache.flink.runtime.taskexecutor.rpc.RpcInputSplitProvider;
-import org.apache.flink.runtime.taskexecutor.rpc.RpcKvStateRegistryListener;
 import org.apache.flink.runtime.taskexecutor.rpc.RpcPartitionStateChecker;
 import org.apache.flink.runtime.taskexecutor.rpc.RpcTaskOperatorEventGateway;
 import org.apache.flink.runtime.taskexecutor.slot.SlotActions;
@@ -256,9 +254,6 @@ public class TaskExecutor extends RpcEndpoint implements TaskExecutorGateway {
     /** The network component in the task manager. */
     private final ShuffleEnvironment<?, ?> shuffleEnvironment;
 
-    /** The kvState registration service in the task manager. */
-    private final KvStateService kvStateService;
-
     private final Executor ioExecutor;
 
     /** {@link MemoryManager} shared across all tasks. */
@@ -365,7 +360,6 @@ public class TaskExecutor extends RpcEndpoint implements TaskExecutorGateway {
         this.channelStateExecutorFactoryManager =
                 taskExecutorServices.getTaskManagerChannelStateManager();
         this.shuffleEnvironment = taskExecutorServices.getShuffleEnvironment();
-        this.kvStateService = taskExecutorServices.getKvStateService();
         this.ioExecutor = taskExecutorServices.getIOExecutor();
         this.resourceManagerLeaderRetriever = haServices.getResourceManagerLeaderRetriever();
 
@@ -853,7 +847,6 @@ public class TaskExecutor extends RpcEndpoint implements TaskExecutorGateway {
                             sharedResources,
                             taskExecutorServices.getIOManager(),
                             taskExecutorServices.getShuffleEnvironment(),
-                            taskExecutorServices.getKvStateService(),
                             taskExecutorServices.getBroadcastVariableManager(),
                             taskExecutorServices.getTaskEventDispatcher(),
                             externalResourceInfoProvider,
@@ -1125,19 +1118,31 @@ public class TaskExecutor extends RpcEndpoint implements TaskExecutorGateway {
             ExecutionAttemptID executionAttemptID,
             long completedCheckpointId,
             long completedCheckpointTimestamp,
-            long lastSubsumedCheckpointId) {
+            long lastSubsumedCheckpointId,
+            @Nullable RegionalCheckpointInfo regionalInfo,
+            long fallbackCheckpointId) {
         final Task task = taskSlotTable.getTask(executionAttemptID);
         if (task != null) {
             try (MdcCloseable ignored =
                     MdcUtils.withContext(MdcUtils.asContextData(task.getJobID()))) {
                 log.debug(
-                        "Confirm completed checkpoint {}@{} and last subsumed checkpoint {} for {}.",
+                        "Confirm completed checkpoint {}@{} and last subsumed checkpoint {} for {} "
+                                + "(fallbackCheckpointId={}).",
                         completedCheckpointId,
                         completedCheckpointTimestamp,
                         lastSubsumedCheckpointId,
-                        executionAttemptID);
-                task.notifyCheckpointComplete(completedCheckpointId);
-
+                        executionAttemptID,
+                        fallbackCheckpointId);
+                if (fallbackCheckpointId != CheckpointStoreUtil.INVALID_CHECKPOINT_ID) {
+                    // Regional checkpoint fallback notification: this task's region fell back to
+                    // the historical checkpoint. Notify the task to clean up stale local state.
+                    task.notifyRegionalCheckpointFallback(
+                            completedCheckpointId, fallbackCheckpointId);
+                } else if (regionalInfo != null) {
+                    task.notifyRegionalCheckpointComplete(completedCheckpointId, regionalInfo);
+                } else {
+                    task.notifyCheckpointComplete(completedCheckpointId);
+                }
                 task.notifyCheckpointSubsumed(lastSubsumedCheckpointId);
                 return CompletableFuture.completedFuture(Acknowledge.get());
             }
@@ -2010,8 +2015,6 @@ public class TaskExecutor extends RpcEndpoint implements TaskExecutorGateway {
         PartitionProducerStateChecker partitionStateChecker =
                 new RpcPartitionStateChecker(jobMasterGateway);
 
-        registerQueryableState(job.getJobId(), jobMasterGateway);
-
         return job.connect(
                 resourceID,
                 jobMasterGateway,
@@ -2026,18 +2029,6 @@ public class TaskExecutor extends RpcEndpoint implements TaskExecutorGateway {
         checkNotNull(jobManagerConnection);
 
         final JobID jobId = jobManagerConnection.getJobId();
-
-        final KvStateRegistry kvStateRegistry = kvStateService.getKvStateRegistry();
-
-        if (kvStateRegistry != null) {
-            kvStateRegistry.unregisterListener(jobId);
-        }
-
-        final KvStateClientProxy kvStateClientProxy = kvStateService.getKvStateClientProxy();
-
-        if (kvStateClientProxy != null) {
-            kvStateClientProxy.updateKvStateLocationOracle(jobManagerConnection.getJobId(), null);
-        }
 
         JobMasterGateway jobManagerGateway = jobManagerConnection.getJobManagerGateway();
         jobManagerGateway.disconnectTaskManager(getResourceID(), cause);
@@ -2102,24 +2093,6 @@ public class TaskExecutor extends RpcEndpoint implements TaskExecutorGateway {
                                 jobPartitionToCleanupSet.remove(jobId);
                             },
                             getMainThreadExecutor());
-        }
-    }
-
-    private void registerQueryableState(JobID jobId, JobMasterGateway jobMasterGateway) {
-        final KvStateServer kvStateServer = kvStateService.getKvStateServer();
-        final KvStateRegistry kvStateRegistry = kvStateService.getKvStateRegistry();
-
-        if (kvStateServer != null && kvStateRegistry != null) {
-            kvStateRegistry.registerListener(
-                    jobId,
-                    new RpcKvStateRegistryListener(
-                            jobMasterGateway, kvStateServer.getServerAddress()));
-        }
-
-        final KvStateClientProxy kvStateProxy = kvStateService.getKvStateClientProxy();
-
-        if (kvStateProxy != null) {
-            kvStateProxy.updateKvStateLocationOracle(jobId, jobMasterGateway);
         }
     }
 

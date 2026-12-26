@@ -26,6 +26,7 @@ import org.apache.flink.api.common.JobInfoImpl;
 import org.apache.flink.api.common.TaskInfo;
 import org.apache.flink.api.common.TaskInfoImpl;
 import org.apache.flink.api.common.cache.DistributedCache;
+import org.apache.flink.api.common.state.RegionalCheckpointInfo;
 import org.apache.flink.api.common.time.Deadline;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.TaskManagerOptions;
@@ -76,12 +77,10 @@ import org.apache.flink.runtime.memory.SharedResources;
 import org.apache.flink.runtime.metrics.groups.TaskMetricGroup;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
 import org.apache.flink.runtime.operators.coordination.TaskNotRunningException;
-import org.apache.flink.runtime.query.TaskKvStateRegistry;
 import org.apache.flink.runtime.shuffle.ShuffleEnvironment;
 import org.apache.flink.runtime.shuffle.ShuffleIOOwnerContext;
 import org.apache.flink.runtime.state.TaskStateManager;
 import org.apache.flink.runtime.taskexecutor.GlobalAggregateManager;
-import org.apache.flink.runtime.taskexecutor.KvStateService;
 import org.apache.flink.runtime.taskexecutor.PartitionProducerStateChecker;
 import org.apache.flink.runtime.taskexecutor.slot.TaskSlotPayload;
 import org.apache.flink.types.Either;
@@ -230,6 +229,9 @@ public class Task
 
     private final ResultPartitionWriter[] partitionWriters;
 
+    /** Consumer parallelism of each partition in {@link #partitionWriters}, in the same order. */
+    private final int[] partitionConsumerParallelisms;
+
     private final IndexedInputGate[] inputGates;
 
     /** Connection to the task manager. */
@@ -254,9 +256,6 @@ public class Task
 
     /** The cache for user-defined files that the invokable requires. */
     private final FileCache fileCache;
-
-    /** The service for kvState registration of this task. */
-    private final KvStateService kvStateService;
 
     /** The registry of this task which enables live reporting of accumulators. */
     private final AccumulatorRegistry accumulatorRegistry;
@@ -330,7 +329,6 @@ public class Task
             SharedResources sharedResources,
             IOManager ioManager,
             ShuffleEnvironment<?, ?> shuffleEnvironment,
-            KvStateService kvStateService,
             BroadcastVariableManager bcVarManager,
             TaskEventDispatcher taskEventDispatcher,
             ExternalResourceInfoProvider externalResourceInfoProvider,
@@ -397,7 +395,6 @@ public class Task
 
         this.classLoaderHandle = Preconditions.checkNotNull(classLoaderHandle);
         this.fileCache = Preconditions.checkNotNull(fileCache);
-        this.kvStateService = Preconditions.checkNotNull(kvStateService);
         this.taskManagerConfig = Preconditions.checkNotNull(taskManagerConfig);
 
         this.metrics = metricGroup;
@@ -423,6 +420,10 @@ public class Task
                         .toArray(new ResultPartitionWriter[] {});
 
         this.partitionWriters = resultPartitionWriters;
+        this.partitionConsumerParallelisms =
+                resultPartitionDeploymentDescriptors.stream()
+                        .mapToInt(ResultPartitionDeploymentDescriptor::getConsumerParallelism)
+                        .toArray();
 
         // consumed intermediate result partitions
         final IndexedInputGate[] gates =
@@ -705,9 +706,6 @@ public class Task
             //  call the user code initialization methods
             // ----------------------------------------------------------------
 
-            TaskKvStateRegistry kvStateRegistry =
-                    kvStateService.createKvStateTaskRegistry(jobId, getJobVertexId());
-
             Environment env =
                     new RuntimeEnvironment(
                             jobId,
@@ -727,10 +725,10 @@ public class Task
                             taskStateManager,
                             aggregateManager,
                             accumulatorRegistry,
-                            kvStateRegistry,
                             inputSplitProvider,
                             distributedCacheEntries,
                             partitionWriters,
+                            partitionConsumerParallelisms,
                             inputGates,
                             taskEventDispatcher,
                             checkpointResponder,
@@ -1490,10 +1488,33 @@ public class Task
                 NotifyCheckpointOperation.SUBSUME);
     }
 
+    public void notifyRegionalCheckpointComplete(long checkpointId, RegionalCheckpointInfo info) {
+        notifyCheckpoint(
+                checkpointId,
+                CheckpointStoreUtil.INVALID_CHECKPOINT_ID,
+                NotifyCheckpointOperation.COMPLETE,
+                info);
+    }
+
+    public void notifyRegionalCheckpointFallback(
+            final long checkpointId, final long fallbackCheckpointId) {
+        notifyCheckpoint(
+                checkpointId, fallbackCheckpointId, NotifyCheckpointOperation.REGIONAL_FALLBACK);
+    }
+
     private void notifyCheckpoint(
             long checkpointId,
             long latestCompletedCheckpointId,
             NotifyCheckpointOperation notifyCheckpointOperation) {
+        notifyCheckpoint(
+                checkpointId, latestCompletedCheckpointId, notifyCheckpointOperation, null);
+    }
+
+    private void notifyCheckpoint(
+            long checkpointId,
+            long latestCompletedCheckpointId,
+            NotifyCheckpointOperation notifyCheckpointOperation,
+            @Nullable RegionalCheckpointInfo info) {
         TaskInvokable invokable = this.invokable;
 
         if (executionState == ExecutionState.RUNNING && invokable != null) {
@@ -1506,8 +1527,18 @@ public class Task
                                         checkpointId, latestCompletedCheckpointId);
                         break;
                     case COMPLETE:
+                        if (info == null) {
+                            ((CheckpointableTask) invokable)
+                                    .notifyCheckpointCompleteAsync(checkpointId);
+                        } else {
+                            ((CheckpointableTask) invokable)
+                                    .notifyRegionalCheckpointCompleteAsync(checkpointId, info);
+                        }
+                        break;
+                    case REGIONAL_FALLBACK:
                         ((CheckpointableTask) invokable)
-                                .notifyCheckpointCompleteAsync(checkpointId);
+                                .notifyRegionalCheckpointFallbackAsync(
+                                        checkpointId, latestCompletedCheckpointId);
                         break;
                     case SUBSUME:
                         ((CheckpointableTask) invokable)
@@ -1526,6 +1557,7 @@ public class Task
                 switch (notifyCheckpointOperation) {
                     case ABORT:
                     case COMPLETE:
+                    case REGIONAL_FALLBACK:
                         if (getExecutionState() == ExecutionState.RUNNING) {
                             failExternally(
                                     new RuntimeException(
@@ -1902,6 +1934,7 @@ public class Task
     public enum NotifyCheckpointOperation {
         ABORT,
         COMPLETE,
+        REGIONAL_FALLBACK,
         SUBSUME
     }
 }

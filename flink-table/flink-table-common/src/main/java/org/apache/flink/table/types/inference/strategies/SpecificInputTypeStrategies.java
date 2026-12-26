@@ -66,6 +66,12 @@ public final class SpecificInputTypeStrategies {
     /** See {@link ObjectOfInputTypeStrategy}. */
     public static final InputTypeStrategy OBJECT_OF = new ObjectOfInputTypeStrategy();
 
+    /** See {@link VariantGetInputTypeStrategy}. */
+    public static final InputTypeStrategy VARIANT_GET = new VariantGetInputTypeStrategy();
+
+    /** See {@link XmlStringInputTypeStrategy}. */
+    public static final InputTypeStrategy XML_STRING = new XmlStringInputTypeStrategy();
+
     /** See {@link ObjectUpdateInputTypeStrategy}. */
     public static final InputTypeStrategy OBJECT_UPDATE = new ObjectUpdateInputTypeStrategy();
 
@@ -84,7 +90,7 @@ public final class SpecificInputTypeStrategies {
             or(
                     logical(LogicalTypeFamily.CHARACTER_STRING),
                     logical(LogicalTypeFamily.BINARY_STRING),
-                    logical(LogicalTypeFamily.TIMESTAMP),
+                    logical(LogicalTypeFamily.DATETIME),
                     logical(LogicalTypeFamily.CONSTRUCTED),
                     logical(LogicalTypeFamily.NUMERIC),
                     logical(LogicalTypeRoot.STRUCTURED_TYPE),
@@ -108,6 +114,13 @@ public final class SpecificInputTypeStrategies {
     /** Argument type representing the array is comparable. */
     public static final ArgumentTypeStrategy ARRAY_FULLY_COMPARABLE =
             new ArrayComparableElementArgumentTypeStrategy(StructuredComparison.FULL);
+
+    /** See {@link ArrayOfEntriesArgumentTypeStrategy}. */
+    public static final ArgumentTypeStrategy ARRAY_OF_ENTRIES_ARG =
+            new ArrayOfEntriesArgumentTypeStrategy();
+
+    /** Argument type derived from the map key type. */
+    public static final ArgumentTypeStrategy MAP_KEY_ARG = new MapKeyArgumentTypeStrategy();
 
     /**
      * Input strategy for {@link BuiltInFunctionDefinitions#JSON_OBJECT}.

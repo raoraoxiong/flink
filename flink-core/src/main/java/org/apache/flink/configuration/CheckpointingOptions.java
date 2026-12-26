@@ -232,6 +232,30 @@ public class CheckpointingOptions {
                                     .build());
 
     /**
+     * Whether the checkpoint directories are created when the job starts, instead of when the first
+     * checkpoint is triggered.
+     */
+    @Documentation.Section(Documentation.Sections.EXPERT_CHECKPOINTING)
+    public static final ConfigOption<Boolean> CREATE_DIRECTORIES_ON_JOB_START =
+            ConfigOptions.key("execution.checkpointing.create-directories-on-job-start")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            Description.builder()
+                                    .text(
+                                            "Whether to create the directories of the checkpoint storage (for example the "
+                                                    + "'shared' and 'taskowned' directories) when the job starts. If set to false, "
+                                                    + "they are created when the first checkpoint is triggered instead, which avoids "
+                                                    + "blocking job startup on file systems where creating directories is a slow "
+                                                    + "remote call, such as object stores.")
+                                    .linebreak()
+                                    .text(
+                                            "WARNING: If set to false, an unusable checkpoint location is no longer detected "
+                                                    + "when the job starts. It surfaces as checkpoint failures, and fails the job "
+                                                    + "once the tolerable number of checkpoint failures is exceeded.")
+                                    .build());
+
+    /**
      * The minimum size of state data files. All state chunks smaller than that are stored inline in
      * the root checkpoint metadata file.
      */
@@ -285,6 +309,48 @@ public class CheckpointingOptions {
                                     + StateRecoveryOptions.LOCAL_RECOVERY.key()
                                     + ". By default, local backup is deactivated. Local backup currently only "
                                     + "covers keyed state backends (including both the EmbeddedRocksDBStateBackend and the HashMapStateBackend).");
+
+    // ------------------------------------------------------------------------
+    //  Options related to regional checkpoint
+    // ------------------------------------------------------------------------
+
+    @Experimental
+    @Documentation.Section(Documentation.Sections.EXPERT_CHECKPOINTING)
+    public static final ConfigOption<Boolean> REGIONAL_CHECKPOINT_ENABLED =
+            ConfigOptions.key("execution.checkpointing.region.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Allows a checkpoint to reuse the last completed state of failed "
+                                    + "pipelined regions. Enable this only for independent regions "
+                                    + "connected by pointwise edges, where state from different "
+                                    + "checkpoints can safely be combined. A successful global "
+                                    + "checkpoint is required after startup or restore. Savepoints "
+                                    + "always require all tasks to succeed.");
+
+    @Experimental
+    @Documentation.Section(Documentation.Sections.EXPERT_CHECKPOINTING)
+    public static final ConfigOption<Double> REGIONAL_CHECKPOINT_MAX_FAILURE_RATIO =
+            ConfigOptions.key("execution.checkpointing.region.max-failure-ratio")
+                    .doubleType()
+                    .defaultValue(0.3)
+                    .withDescription(
+                            "Maximum fraction of pipelined regions that may fall back in one "
+                                    + "checkpoint, from 0 to 1 inclusive. At least one region must "
+                                    + "succeed. For example, two regions require a value of at least "
+                                    + "0.5 to tolerate one failed region.");
+
+    @Experimental
+    @Documentation.Section(Documentation.Sections.EXPERT_CHECKPOINTING)
+    public static final ConfigOption<Integer> REGIONAL_CHECKPOINT_MAX_CONSECUTIVE_FAILURES =
+            ConfigOptions.key("execution.checkpointing.region.max-consecutive-failures")
+                    .intType()
+                    .defaultValue(2)
+                    .withDescription(
+                            "Maximum number of consecutive completed checkpoints that may reuse "
+                                    + "historical state. Once this limit is reached, a successful "
+                                    + "global checkpoint is required before another fallback. "
+                                    + "Set this to 0 to prevent fallback.");
 
     // ------------------------------------------------------------------------
     //  Options related to file merging
@@ -730,6 +796,11 @@ public class CheckpointingOptions {
                                                     + "checkpoints disabled for the new execution.",
                                             TextElement.code(
                                                     UNALIGNED_RECOVER_OUTPUT_ON_DOWNSTREAM.key()))
+                                    .linebreak()
+                                    .linebreak()
+                                    .text(
+                                            "Checkpointing during recovery is currently not supported when %s is greater than 0, and will be disabled in this case.",
+                                            TextElement.code(ALIGNED_CHECKPOINT_TIMEOUT.key()))
                                     .build());
 
     /**
@@ -831,10 +902,10 @@ public class CheckpointingOptions {
     /**
      * Determines whether unaligned checkpoint support during recovery is enabled.
      *
-     * <p>This feature requires {@link #UNALIGNED_RECOVER_OUTPUT_ON_DOWNSTREAM} to be enabled. Note
-     * that it does not require unaligned checkpoints to be currently enabled, because a job may
-     * restore from an unaligned checkpoint while having unaligned checkpoints disabled for the new
-     * execution.
+     * <p>Requires both {@link #UNALIGNED_RECOVER_OUTPUT_ON_DOWNSTREAM} and unaligned checkpoints to
+     * be enabled, because checkpointing during recovery is only supported on the unaligned
+     * barrier-handler path. It is also disabled when {@link #ALIGNED_CHECKPOINT_TIMEOUT} is
+     * positive.
      *
      * @param config the configuration to check
      * @return {@code true} if unaligned checkpointing during recovery is enabled, {@code false}
@@ -845,6 +916,11 @@ public class CheckpointingOptions {
         if (!config.get(UNALIGNED_RECOVER_OUTPUT_ON_DOWNSTREAM)) {
             return false;
         }
-        return config.get(CHECKPOINTING_DURING_RECOVERY_ENABLED);
+        // TODO FLINK-40526: Support checkpointing during recovery with aligned checkpoint timeout.
+        if (!config.get(ALIGNED_CHECKPOINT_TIMEOUT).isZero()) {
+            return false;
+        }
+        return config.get(CHECKPOINTING_DURING_RECOVERY_ENABLED)
+                && isUnalignedCheckpointEnabled(config);
     }
 }

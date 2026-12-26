@@ -82,10 +82,10 @@ env.get_checkpoint_config().enable_unaligned_checkpoints()
 {{< /tab >}}
 {{< /tabs >}}
 
-或者在 `flink-conf.yml` 配置文件中增加配置：
+或者在 `config.yaml` 配置文件中增加配置：
 
-```
-execution.checkpointing.unaligned: true
+```yaml
+execution.checkpointing.unaligned.enabled: true
 ```
 
 ### 对齐 Checkpoint 的超时
@@ -97,9 +97,9 @@ StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironm
 env.getCheckpointConfig().setAlignedCheckpointTimeout(Duration.ofSeconds(30));
 ```
 
-或是在 `flink-conf.yml` 配置文件中配置：
+或是在 `config.yaml` 配置文件中配置：
 
-```
+```yaml
 execution.checkpointing.aligned-checkpoint-timeout: 30 s
 ```
 
@@ -169,6 +169,10 @@ Key仍然存在。
 消费数据并将修改应有于记录来获得状态。
 
 
+#### 包含 In-flight 数据时的扩缩容
+
+以不同的并行度从非对齐 Checkpoint 恢复时，如果新的并行度改变了含有 In-flight 数据的数据交换的算子链（Operator Chaining），则不支持这种恢复。其中一部分恢复会被拒绝，另一部分不会报错，但会把 In-flight 数据恢复到错误的数据交换上（[FLINK-41962](https://issues.apache.org/jira/browse/FLINK-41962)）。如需对这类作业扩缩容，请先以原并行度恢复，触发 Savepoint，再以新的并行度从该 Savepoint 恢复。详情参见 [checkpoints 与 savepoints]({{< ref "docs/ops/state/checkpoints_vs_savepoints" >}})。
+
 ### Troubleshooting
 
 #### Corrupted in-flight data
@@ -176,7 +180,7 @@ Key仍然存在。
 以下描述的操作是最后采取的手段，因为它们将会导致数据的丢失。
 {{< /hint >}}
 为了防止 In-flight 数据损坏，或者由于其他原因导致作业应该在没有 In-flight 数据的情况下恢复，可以使用
-[recover-without-channel-state.checkpoint-id]({{< ref "docs/deployment/config" >}}#execution-checkpointing-recover-without-channel-state-checkpoint)
+[execution.state-recovery.without-channel-state.checkpoint-id]({{< ref "docs/deployment/config" >}}#execution-state-recovery-without-channel-state-checkpoint-id)
 属性。该属性需要指定一个 Checkpoint Id，对它来说 In-flight 中的数据将会被忽略。除非已经持久化的 In-flight 数据内部的损坏导致无
 法恢复的情况，否则不要设置该属性。只有在重新部署作业后该属性才会生效，这就意味着只有启用 [externalized checkpoint]({{< ref "docs/dev/datastream/fault-tolerance/checkpointing" >}}#enabling-and-configuring-checkpointing)  
 时，此操作才有意义。

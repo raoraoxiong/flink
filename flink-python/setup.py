@@ -326,10 +326,13 @@ try:
                         'protobuf>=6.31.1,<7.0.0.dev0',
                         'numpy>=1.22.4',
                         'pandas>=1.3.0,<2.3',  # FLINK-38513: 2.3+ drops cp39 wheels
-                        'pyarrow>=5.0.0,<21.0.0',
-                        'pemja>=0.5.7,<0.5.8;platform_system != "Windows"',
+                        'pyarrow>=5.0.0,<26.0.0',
+                        'pemja>=0.6.3,<0.7;platform_system != "Windows"',
                         'httplib2>=0.19.0',
                         'ruamel.yaml>=0.18.4',
+                        # deprecated() landed in 4.5.0; 4.7.0 declares 3.12 support.
+                        'typing-extensions>=4.5.0;python_version < "3.12"',
+                        'typing-extensions>=4.7.0;python_version >= "3.12"',
                         apache_flink_libraries_dependency]
 
     setup(
@@ -357,7 +360,8 @@ try:
             'Programming Language :: Python :: 3.9',
             'Programming Language :: Python :: 3.10',
             'Programming Language :: Python :: 3.11',
-            'Programming Language :: Python :: 3.12'],
+            'Programming Language :: Python :: 3.12',
+            'Programming Language :: Python :: 3.13'],
         ext_modules=extensions
     )
 finally:

@@ -42,6 +42,8 @@ import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashMap;
 import java.util.List;
@@ -95,11 +97,16 @@ class SqlNodeToOperationConvertTableToMaterializedTableTest
             final String sql =
                     "CREATE OR ALTER MATERIALIZED TABLE "
                             + SOURCE_REGULAR_TABLE_NAME
-                            + " AS SELECT a, b FROM t1";
+                            + " AS SELECT a, b FROM missing_table";
             assertThatThrownBy(() -> parse(sql))
                     .isInstanceOf(ValidationException.class)
                     .hasMessageContaining(
-                            "Regular table does not support create or alter operation.");
+                            "The table 'builtin.default.src_table' is a regular table. To convert"
+                                    + " it into a materialized table, set"
+                                    + " 'table.materialized-table.conversion-from-table.enabled'"
+                                    + " to true in config.yaml or in the configuration the session"
+                                    + " is created with. Setting it in a running session has no"
+                                    + " effect.");
         }
 
         @Test
@@ -133,7 +140,7 @@ class SqlNodeToOperationConvertTableToMaterializedTableTest
                             () ->
                                     parse(
                                             "CREATE OR ALTER MATERIALIZED TABLE src_view"
-                                                    + " AS SELECT a, b FROM t1"))
+                                                    + " AS SELECT a, b FROM missing_table"))
                     .isInstanceOf(ValidationException.class)
                     .hasMessageContaining(
                             "VIEW does not support the CREATE OR ALTER MATERIALIZED TABLE operation.");
@@ -169,7 +176,12 @@ class SqlNodeToOperationConvertTableToMaterializedTableTest
             assertThatThrownBy(() -> parse(conversionSql()))
                     .isInstanceOf(ValidationException.class)
                     .hasMessageContaining(
-                            "Regular table does not support create or alter operation.");
+                            "The table 'builtin.default.src_table' is a regular table. To convert"
+                                    + " it into a materialized table, set"
+                                    + " 'table.materialized-table.conversion-from-table.enabled'"
+                                    + " to true in config.yaml or in the configuration the session"
+                                    + " is created with. Setting it in a running session has no"
+                                    + " effect.");
         }
 
         @Test
@@ -196,7 +208,12 @@ class SqlNodeToOperationConvertTableToMaterializedTableTest
             assertThatThrownBy(() -> parse(conversionSql()))
                     .isInstanceOf(ValidationException.class)
                     .hasMessageContaining(
-                            "Regular table does not support create or alter operation.");
+                            "The table 'builtin.default.src_table' is a regular table. To convert"
+                                    + " it into a materialized table, set"
+                                    + " 'table.materialized-table.conversion-from-table.enabled'"
+                                    + " to true in config.yaml or in the configuration the session"
+                                    + " is created with. Setting it in a running session has no"
+                                    + " effect.");
         }
 
         private String conversionSql() {
@@ -335,6 +352,64 @@ class SqlNodeToOperationConvertTableToMaterializedTableTest
     }
 
     @Nested
+    class PartitionKeys {
+
+        @BeforeEach
+        void enableConversion() {
+            configureConversionEnabled(true);
+        }
+
+        @Test
+        void partitionedTableKeepsItsDeclaredPartitionKeys()
+                throws TableAlreadyExistException, DatabaseNotExistException {
+            sourceTable("src_part").withPartitionKeys("b", "a").create();
+
+            assertThat(
+                            convertedOperation(
+                                            "CREATE OR ALTER MATERIALIZED TABLE src_part"
+                                                    + " PARTITIONED BY (b, a)"
+                                                    + " AS SELECT a, b, ts FROM t1_with_ts")
+                                    .getMaterializedTable()
+                                    .getPartitionKeys())
+                    .containsExactly("b", "a");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"", " PARTITIONED BY (a, b)"})
+        void partitionedTableRejectsOtherPartitionKeys(String partitionedBy)
+                throws TableAlreadyExistException, DatabaseNotExistException {
+            sourceTable("src_part").withPartitionKeys("b", "a").create();
+
+            assertThatThrownBy(
+                            () ->
+                                    parse(
+                                            "CREATE OR ALTER MATERIALIZED TABLE src_part"
+                                                    + partitionedBy
+                                                    + " AS SELECT a, b, ts FROM t1_with_ts"))
+                    .isInstanceOf(ValidationException.class)
+                    .hasMessage(
+                            "The table 'builtin.default.src_part' is partitioned, so the conversion"
+                                    + " statement must declare its partition keys in the same"
+                                    + " order: PARTITIONED BY (b, a).");
+        }
+
+        @Test
+        void unpartitionedTableTakesDeclaredPartitionKeys()
+                throws TableAlreadyExistException, DatabaseNotExistException {
+            sourceTable("src_unpart").create();
+
+            assertThat(
+                            convertedOperation(
+                                            "CREATE OR ALTER MATERIALIZED TABLE src_unpart"
+                                                    + " PARTITIONED BY (b)"
+                                                    + " AS SELECT a, b, ts FROM t1_with_ts")
+                                    .getMaterializedTable()
+                                    .getPartitionKeys())
+                    .containsExactly("b");
+        }
+    }
+
+    @Nested
     class SchemaDerivation {
 
         @BeforeEach
@@ -432,6 +507,26 @@ class SqlNodeToOperationConvertTableToMaterializedTableTest
                                     + " AS SELECT a, b, ts FROM t1_with_ts");
 
             assertThat(newSchema.getColumnNames()).containsExactly("b", "a", "ts");
+        }
+
+        @Test
+        void columnIdentifiersOnlyReorderStoresQueryInTableOrder() throws Exception {
+            sourceTable("src_reorder_query").create();
+
+            final ConvertTableToMaterializedTableOperation op =
+                    convertedOperation(
+                            "CREATE OR ALTER MATERIALIZED TABLE src_reorder_query (b, a, ts)"
+                                    + " AS SELECT a, b, ts FROM t1_with_ts");
+
+            final String expandedQuery = op.getMaterializedTable().getExpandedQuery();
+            assertThat(outputColumnNames(expandedQuery)).containsExactly("b", "a", "ts");
+            assertThat(op.getTableChanges())
+                    .filteredOn(TableChange.ModifyDefinitionQuery.class::isInstance)
+                    .map(
+                            change ->
+                                    ((TableChange.ModifyDefinitionQuery) change)
+                                            .getDefinitionQuery())
+                    .containsExactly(expandedQuery);
         }
 
         @Test
@@ -617,6 +712,7 @@ class SqlNodeToOperationConvertTableToMaterializedTableTest
         private boolean withWatermark;
         private boolean withPrimaryKey;
         private boolean withNonPersistedColumns;
+        private String[] partitionKeys = new String[0];
 
         private SourceTableBuilder(String name) {
             this.name = name;
@@ -634,6 +730,11 @@ class SqlNodeToOperationConvertTableToMaterializedTableTest
 
         SourceTableBuilder withNonPersistedColumns() {
             this.withNonPersistedColumns = true;
+            return this;
+        }
+
+        SourceTableBuilder withPartitionKeys(String... partitionKeys) {
+            this.partitionKeys = partitionKeys;
             return this;
         }
 
@@ -655,7 +756,11 @@ class SqlNodeToOperationConvertTableToMaterializedTableTest
             final Map<String, String> options = new HashMap<>();
             options.put("connector", "COLLECTION");
             final CatalogTable table =
-                    CatalogTable.newBuilder().schema(schema.build()).options(options).build();
+                    CatalogTable.newBuilder()
+                            .schema(schema.build())
+                            .partitionKeys(List.of(partitionKeys))
+                            .options(options)
+                            .build();
             catalog.createTable(
                     new ObjectPath(catalogManager.getCurrentDatabase(), name), table, false);
         }

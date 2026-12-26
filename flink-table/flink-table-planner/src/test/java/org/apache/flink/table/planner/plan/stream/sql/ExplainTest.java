@@ -19,8 +19,12 @@
 package org.apache.flink.table.planner.plan.stream.sql;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.table.api.Explainable;
+import org.apache.flink.table.api.MaterializedTableDescriptor;
 import org.apache.flink.table.api.TableConfig;
 import org.apache.flink.table.api.config.TableConfigOptions;
+import org.apache.flink.table.api.internal.TableEnvironmentInternal;
+import org.apache.flink.table.operations.materializedtable.CreateMaterializedTableOperation;
 import org.apache.flink.table.planner.utils.StreamTableTestUtil;
 import org.apache.flink.table.planner.utils.TableTestBase;
 import org.apache.flink.table.planner.utils.TableTestUtil;
@@ -44,6 +48,9 @@ public class ExplainTest extends TableTestBase {
      */
     private static final boolean REGENERATE_FILES =
             "true".equalsIgnoreCase(System.getenv("PLAN_TEST_FORCE_OVERWRITE"));
+
+    private static final MaterializedTableDescriptor VALUES_DESCRIPTOR =
+            MaterializedTableDescriptor.newBuilder().option("connector", "values").build();
 
     private StreamTableTestUtil util;
     private TestInfo testInfo;
@@ -76,6 +83,10 @@ public class ExplainTest extends TableTestBase {
                         + "    `b`\n"
                         + "  FROM\n"
                         + "    MyTable");
+        verifyExplain(
+                util.getTableEnv()
+                        .sqlQuery("SELECT `a`, `b` FROM MyTable")
+                        .materializeInto("MyMTTable", VALUES_DESCRIPTOR));
     }
 
     @Test
@@ -93,21 +104,24 @@ public class ExplainTest extends TableTestBase {
                         + "    `b`\n"
                         + "  FROM\n"
                         + "    MyTable");
+        verifyExplain(
+                util.getTableEnv()
+                        .sqlQuery("SELECT `b`, CAST(`a` AS BIGINT) AS `a` FROM MyTable")
+                        .materializeInto("MyMTTable", VALUES_DESCRIPTOR));
     }
 
     @Test
     void testExplainAlterMaterializedTable() {
-        util.getTableEnv()
-                .executeSql(
-                        "CREATE OR ALTER MATERIALIZED TABLE MyMTTable\n"
-                                + " WITH (\n"
-                                + "   'connector' = 'values'\n"
-                                + ") AS\n"
-                                + "  SELECT\n"
-                                + "    `a`,\n"
-                                + "    `b`\n"
-                                + "  FROM\n"
-                                + "    MyTable");
+        createMaterializedTableInCatalog(
+                "CREATE OR ALTER MATERIALIZED TABLE MyMTTable\n"
+                        + " WITH (\n"
+                        + "   'connector' = 'values'\n"
+                        + ") AS\n"
+                        + "  SELECT\n"
+                        + "    `a`,\n"
+                        + "    `b`\n"
+                        + "  FROM\n"
+                        + "    MyTable");
         verifyExplain(
                 "ALTER MATERIALIZED TABLE MyMTTable\n"
                         + "AS\n"
@@ -120,18 +134,56 @@ public class ExplainTest extends TableTestBase {
     }
 
     @Test
+    void testExplainOptionsOnlyAlterMaterializedTable() {
+        createMaterializedTableInCatalog(
+                "CREATE OR ALTER MATERIALIZED TABLE MyMTTable\n"
+                        + " WITH (\n"
+                        + "   'connector' = 'values'\n"
+                        + ") AS\n"
+                        + "  SELECT\n"
+                        + "    `a`,\n"
+                        + "    `b`\n"
+                        + "  FROM\n"
+                        + "    MyTable");
+        verifyExplainResult(
+                util.getTableEnv()
+                        .fromMaterializedTable("MyMTTable")
+                        .alter()
+                        .option("sink.drop-late-event", "false")
+                        .explain(),
+                "testExplainOptionsOnlyAlterMaterializedTable");
+    }
+
+    @Test
+    void testExplainMaterializedTable() {
+        createMaterializedTableInCatalog(
+                "CREATE OR ALTER MATERIALIZED TABLE MyMTTable\n"
+                        + " WITH (\n"
+                        + "   'connector' = 'values'\n"
+                        + ") AS\n"
+                        + "  SELECT\n"
+                        + "    `a`,\n"
+                        + "    `b`\n"
+                        + "  FROM\n"
+                        + "    MyTable");
+
+        verifyExplain(
+                util.getTableEnv().fromMaterializedTable("MyMTTable"),
+                "testExplainCreateMaterializedTable");
+    }
+
+    @Test
     void testExplainFullAlterMaterializedTable() {
-        util.getTableEnv()
-                .executeSql(
-                        "CREATE OR ALTER MATERIALIZED TABLE MyMTTable\n"
-                                + " WITH (\n"
-                                + "   'connector' = 'values'\n"
-                                + ") AS\n"
-                                + "  SELECT\n"
-                                + "    `a`,\n"
-                                + "    `b`\n"
-                                + "  FROM\n"
-                                + "    MyTable");
+        createMaterializedTableInCatalog(
+                "CREATE OR ALTER MATERIALIZED TABLE MyMTTable\n"
+                        + " WITH (\n"
+                        + "   'connector' = 'values'\n"
+                        + ") AS\n"
+                        + "  SELECT\n"
+                        + "    `a`,\n"
+                        + "    `b`\n"
+                        + "  FROM\n"
+                        + "    MyTable");
         verifyExplain(
                 "CREATE OR ALTER MATERIALIZED TABLE MyMTTable(\n"
                         + " `b`,\n"
@@ -148,6 +200,10 @@ public class ExplainTest extends TableTestBase {
                         + "    `c`\n"
                         + "  FROM\n"
                         + "    MyTable");
+        verifyExplain(
+                util.getTableEnv()
+                        .sqlQuery("SELECT CAST(`a` AS BIGINT) AS `a`, `b`, `c` FROM MyTable")
+                        .materializeInto("MyMTTable", VALUES_DESCRIPTOR));
     }
 
     @Test
@@ -250,13 +306,40 @@ public class ExplainTest extends TableTestBase {
                 "testExplainCtasWithColumnsInCreateAndQueryParts");
     }
 
+    private void createMaterializedTableInCatalog(String createStatement) {
+        TableEnvironmentInternal tableEnv = (TableEnvironmentInternal) util.getTableEnv();
+        CreateMaterializedTableOperation operation =
+                (CreateMaterializedTableOperation)
+                        tableEnv.getParser().parse(createStatement).get(0);
+        tableEnv.getCatalogManager()
+                .createTable(
+                        operation.getCatalogMaterializedTable(),
+                        operation.getTableIdentifier(),
+                        false);
+    }
+
     private void verifyExplain(final String statement) {
-        final String displayName = this.testInfo.getDisplayName();
-        verifyExplain(statement, displayName.substring(0, displayName.length() - 2));
+        verifyExplain(statement, currentTestName());
     }
 
     private void verifyExplain(final String statement, final String fileName) {
-        final String actual = util.getTableEnv().explainSql(statement);
+        verifyExplainResult(util.getTableEnv().explainSql(statement), fileName);
+    }
+
+    private void verifyExplain(final Explainable<?> explainable) {
+        verifyExplain(explainable, currentTestName());
+    }
+
+    private void verifyExplain(final Explainable<?> explainable, final String fileName) {
+        verifyExplainResult(explainable.explain(), fileName);
+    }
+
+    private String currentTestName() {
+        final String displayName = this.testInfo.getDisplayName();
+        return displayName.substring(0, displayName.length() - 2);
+    }
+
+    private void verifyExplainResult(final String actual, final String fileName) {
         final String fullFileName = fileName + ".out";
         if (REGENERATE_FILES) {
             writeToResource(fullFileName, actual);

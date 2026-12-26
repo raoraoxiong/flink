@@ -106,9 +106,13 @@ WatermarkStrategy \
 ```java
 final StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
 
-DataStream<MyEvent> stream = env.readFile(
-        myFormat, myFilePath, FileProcessingMode.PROCESS_CONTINUOUSLY, 100,
-        FilePathFilter.createDefaultFilter(), typeInfo);
+FileSource<MyEvent> fileSource = FileSource
+        .forRecordStreamFormat(myFormat, myFilePath)
+        .monitorContinuously(Duration.ofMillis(100))
+        .build();
+
+DataStream<MyEvent> stream = env.fromSource(
+        fileSource, WatermarkStrategy.noWatermarks(), "File Source");
 
 DataStream<MyEvent> withTimestampsAndWatermarks = stream
         .filter( event -> event.severity() == WARNING )
@@ -118,7 +122,7 @@ withTimestampsAndWatermarks
         .keyBy( (event) -> event.getGroup() )
         .window(TumblingEventTimeWindows.of(Duration.ofSeconds(10)))
         .reduce( (a, b) -> a.add(b) )
-        .addSink(...);
+        .sinkTo(...);
 ```
 {{< /tab >}}
 {{< tab "Python" >}}
@@ -136,7 +140,7 @@ with_timestamp_and_watermarks = stream \
 
 with_timestamp_and_watermarks \
     .key_by(lambda e: e.get_group()) \
-    .window(TumblingEventTimeWindows.of(Duration.ofSeconds(10))) \
+    .window(TumblingEventTimeWindows.of(Time.seconds(10))) \
     .reduce(lambda a, b: a.add(b)) \
     .add_sink(...)
 ```
@@ -169,6 +173,8 @@ WatermarkStrategy \
 ```
 {{< /tab >}}
 {{< /tabs >}}
+
+请注意，只有在生成 watermark 时才会检查空闲状态，而 watermark 是周期性生成的（参见 `pipeline.auto-watermark-interval`）。空闲超时从第一次自上次生成以来未收到任何记录的生成开始计时，并在此后超过空闲超时的第一次生成时将输入标记为空闲。因此，输入在其最后一条记录之后超过空闲超时时才会被标记为空闲；在周期性生成按计划执行的情况下，即超过空闲超时加一个 watermark 间隔，且最晚为空闲超时加三个 watermark 间隔。数据源处于反压或因 watermark 对齐而暂停的时间不计入空闲超时。
 
 ## Watermark alignment
 
@@ -410,12 +416,12 @@ DataStream<String> stream = env.fromSource(
 {{< /tab >}}
 {{< tab "Python" >}}
 ```python
-kafka_source = KafkaSource.builder()
-    .set_bootstrap_servers(brokers)
-    .set_topics("my-topic")
-    .set_group_id("my-group")
-    .set_starting_offsets(KafkaOffsetsInitializer.earliest())
-    .set_value_only_deserializer(SimpleStringSchema())
+kafka_source = KafkaSource.builder() \
+    .set_bootstrap_servers(brokers) \
+    .set_topics("my-topic") \
+    .set_group_id("my-group") \
+    .set_starting_offsets(KafkaOffsetsInitializer.earliest()) \
+    .set_value_only_deserializer(SimpleStringSchema()) \
     .build()
 
 stream = env.from_source(

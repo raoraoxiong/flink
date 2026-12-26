@@ -30,7 +30,7 @@ from pyflink.table.expressions import (col, lit, range_, and_, or_, current_date
                                        rand, rand_integer, atan2, negative, concat, concat_ws, uuid,
                                        null_of, log, if_then_else, with_columns, call,
                                        to_timestamp_ltz, from_unixtime, to_date, to_timestamp,
-                                       convert_tz, unix_timestamp)
+                                       convert_tz, unix_timestamp, uuid_v4, uuid_v7)
 from pyflink.testing.test_case_utils import PyFlinkTestCase
 
 
@@ -56,7 +56,7 @@ class PyFlinkBatchExpressionTests(PyFlinkTestCase):
         self.assertEqual('and(a, b)', str(expr1 & expr2))
         self.assertEqual('or(a, b)', str(expr1 | expr2))
         self.assertEqual('isNotTrue(a)', str(expr1.is_not_true))
-        self.assertEqual('isNotTrue(a)', str(~expr1))
+        self.assertEqual('not(a)', str(~expr1))
 
         # arithmetic functions
         self.assertEqual('plus(a, b)', str(expr1 + expr2))
@@ -272,6 +272,25 @@ class PyFlinkBatchExpressionTests(PyFlinkTestCase):
                                                   JsonQueryOnEmptyOrError.NULL,
                                                   JsonQueryOnEmptyOrError.EMPTY_ARRAY)))
 
+        # xml functions
+        self.assertEqual("PARSE_XML(a)", str(expr1.parse_xml()))
+        self.assertEqual("PARSE_XML(a, true)", str(expr1.parse_xml(True)))
+        self.assertEqual("TRY_PARSE_XML(a)", str(expr1.try_parse_xml()))
+        self.assertEqual("TRY_PARSE_XML(a, false)", str(expr1.try_parse_xml(False)))
+        self.assertEqual("PARSE_XML(a, b)", str(expr1.parse_xml(expr2)))
+        self.assertEqual("TRY_PARSE_XML(a, b)", str(expr1.try_parse_xml(expr2)))
+        self.assertEqual("XML_STRING(a)", str(expr1.xml_string()))
+        self.assertEqual("XML_STRING(a, 'order')", str(expr1.xml_string('order')))
+
+        # variant functions
+        self.assertEqual("IS_VALID_VARIANT(a)", str(expr1.is_valid_variant()))
+        self.assertEqual("VARIANT_GET(a, '$.x')", str(expr1.variant_get('$.x')))
+        self.assertEqual("VARIANT_GET(a, '$.x', 'INT')",
+                         str(expr1.variant_get('$.x', DataTypes.INT())))
+        self.assertEqual("TRY_VARIANT_GET(a, b)", str(expr1.try_variant_get(expr2)))
+        self.assertEqual("TRY_VARIANT_GET(a, '$.x', 'ARRAY<INT>')",
+                         str(expr1.try_variant_get('$.x', DataTypes.ARRAY(DataTypes.INT()))))
+
         # bitmap functions
         self.assertEqual("BITMAP_AND(a, b)", str(expr1.bitmap_and(expr2)))
         self.assertEqual("BITMAP_ANDNOT(a, b)", str(expr1.bitmap_andnot(expr2)))
@@ -375,6 +394,8 @@ class PyFlinkBatchExpressionTests(PyFlinkTestCase):
         self.assertEqual('concat(a, b, c)', str(concat(expr1, expr2, expr3)))
         self.assertEqual("concat_ws(', ', b, c)", str(concat_ws(', ', expr2, expr3)))
         self.assertEqual('uuid()', str(uuid()))
+        self.assertEqual('UUID_V4()', str(uuid_v4()))
+        self.assertEqual('UUID_V7()', str(uuid_v7()))
         self.assertEqual('null', str(null_of(DataTypes.BIGINT())))
         self.assertEqual('log(a)', str(log(expr1)))
         self.assertEqual('ifThenElse(a, b, c)', str(if_then_else(expr1, expr2, expr3)))

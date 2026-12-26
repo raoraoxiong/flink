@@ -18,7 +18,6 @@
 
 package org.apache.flink.fs.s3native;
 
-import org.apache.flink.annotation.Experimental;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.Configuration;
@@ -61,7 +60,6 @@ import java.util.Map;
  * @see NativeS3FileSystem
  * @see org.apache.flink.core.fs.FileSystemFactory
  */
-@Experimental
 public class NativeS3FileSystemFactory implements FileSystemFactory, MetricsAware {
 
     private static final Logger LOG = LoggerFactory.getLogger(NativeS3FileSystemFactory.class);
@@ -134,7 +132,13 @@ public class NativeS3FileSystemFactory implements FileSystemFactory, MetricsAwar
             ConfigOptions.key("s3.upload.max.concurrent.uploads")
                     .intType()
                     .defaultValue(Runtime.getRuntime().availableProcessors())
-                    .withDescription("Maximum number of concurrent part uploads per stream");
+                    .withDescription(
+                            "Maximum number of concurrent part uploads per stream. All streams of "
+                                    + "a file system together upload at most half as many parts "
+                                    + "at a time as 's3.connection.max' allows (or "
+                                    + "'s3.crt.max-concurrency' when s3.crt.enabled is true), so "
+                                    + "that other requests, such as checkpoint writes, still get "
+                                    + "a connection.");
 
     public static final ConfigOption<String> ENTROPY_INJECT_KEY_OPTION =
             ConfigOptions.key("s3.entropy.key")
@@ -187,6 +191,16 @@ public class NativeS3FileSystemFactory implements FileSystemFactory, MetricsAwar
                     .defaultValue(true)
                     .withDescription(
                             "Enable async read/write operations using S3TransferManager for improved performance");
+
+    public static final ConfigOption<Boolean> DELETE_BATCH_ENABLED =
+            ConfigOptions.key("s3.delete.batch.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Use S3's batch DeleteObjects API when recursively deleting a "
+                                    + "directory, instead of issuing one DeleteObject call per "
+                                    + "file. Disable for S3-compatible stores that don't support "
+                                    + "multi-object delete.");
 
     public static final ConfigOption<Integer> READ_BUFFER_SIZE =
             ConfigOptions.key("s3.read.buffer.size")
@@ -303,6 +317,27 @@ public class NativeS3FileSystemFactory implements FileSystemFactory, MetricsAwar
                                     + "within seconds, causing retries to be abandoned well before the "
                                     + "configured backoff and retry count are exhausted. Disabled by default "
                                     + "so the retry/backoff settings above fully govern retry behavior.");
+
+    /** How the AWS SDK clients retry failed requests, see {@link #RETRY_MODE}. */
+    public enum RetryMode {
+        STANDARD,
+        ADAPTIVE
+    }
+
+    public static final ConfigOption<RetryMode> RETRY_MODE =
+            ConfigOptions.key("s3.retry.mode")
+                    .enumType(RetryMode.class)
+                    .defaultValue(RetryMode.STANDARD)
+                    .withDescription(
+                            "How the AWS SDK retries failed requests. 'standard' (default): every "
+                                    + "request retries on its own, with the delays set by the "
+                                    + "s3.retry.* options. 'adaptive': the same delays, plus a "
+                                    + "client-side rate limiter that slows requests down after "
+                                    + "throttling answers (HTTP 429, S3 SlowDown) and can delay a "
+                                    + "request before its first attempt. It trades latency for "
+                                    + "success rate. The AWS CRT async client (s3.crt.enabled) has "
+                                    + "retries of its own and ignores this option. See "
+                                    + "https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/retry-strategy.html");
 
     public static final ConfigOption<Duration> CONNECTION_TIMEOUT =
             ConfigOptions.key("s3.connection.timeout")
@@ -529,6 +564,7 @@ public class NativeS3FileSystemFactory implements FileSystemFactory, MetricsAwar
         String assumeRoleSessionName = config.get(ASSUME_ROLE_SESSION_NAME);
         int assumeRoleSessionDuration = config.get(ASSUME_ROLE_SESSION_DURATION_SECONDS);
         String credentialsProviderClasses = config.get(AWS_CREDENTIALS_PROVIDER);
+        boolean deleteBatchEnabled = config.get(DELETE_BATCH_ENABLED);
 
         // Apply bucket-specific overrides
         String bucketName = fsUri.getHost();
@@ -561,6 +597,9 @@ public class NativeS3FileSystemFactory implements FileSystemFactory, MetricsAwar
                 }
                 if (overrides.getAssumeRoleSessionDurationSeconds() != null) {
                     assumeRoleSessionDuration = overrides.getAssumeRoleSessionDurationSeconds();
+                }
+                if (overrides.getDeleteBatchEnabled() != null) {
+                    deleteBatchEnabled = overrides.getDeleteBatchEnabled();
                 }
             }
         }
@@ -710,6 +749,7 @@ public class NativeS3FileSystemFactory implements FileSystemFactory, MetricsAwar
                         .retryThrottleBaseDelay(config.get(RETRY_THROTTLE_BASE_DELAY))
                         .retryMaxBackoff(config.get(RETRY_MAX_BACKOFF))
                         .retryCircuitBreakerEnabled(config.get(RETRY_CIRCUIT_BREAKER_ENABLED))
+                        .retryMode(config.get(RETRY_MODE))
                         .credentialsProviderClasses(credentialsProviderClasses)
                         .encryptionConfig(encryptionConfig)
                         .metricPublisher(resolveMetricBridge(config))
@@ -729,6 +769,12 @@ public class NativeS3FileSystemFactory implements FileSystemFactory, MetricsAwar
         }
         S3ClientProvider clientProvider = clientProviderBuilder.build();
 
+        // The part uploads of all streams share one pool. It may only use half of the requests
+        // the client can have in flight, so that uploads cannot delay the other requests of the
+        // file system, such as checkpoint writes, by taking every connection.
+        final int maxUploadThreads =
+                Math.max(1, (crtEnabled ? crtMaxConcurrency : maxConnections) / 2);
+
         NativeS3BulkCopyHelper bulkCopyHelper = null;
         if (bulkCopyEnabled) {
             bulkCopyHelper =
@@ -747,10 +793,12 @@ public class NativeS3FileSystemFactory implements FileSystemFactory, MetricsAwar
                 localTmpDirectory,
                 s3minPartSize,
                 maxConcurrentUploads,
+                maxUploadThreads,
                 bulkCopyHelper,
                 useAsyncOperations,
                 readBufferSize,
-                config.get(FS_CLOSE_TIMEOUT));
+                config.get(FS_CLOSE_TIMEOUT),
+                deleteBatchEnabled);
     }
 
     @Nullable

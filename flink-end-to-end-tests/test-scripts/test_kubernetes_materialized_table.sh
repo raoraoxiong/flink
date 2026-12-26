@@ -69,10 +69,12 @@ function open_session() {
     session_options="{}"
   fi
 
+  # Returns the whole response, so that the caller can print the errors of a failed openSession.
+  # An `exit` in here would only end the caller's command substitution.
   curl -s -X POST \
     -H "Content-Type: application/json" \
     -d "{\"properties\": $session_options}" \
-    "http://localhost:$SQL_GATEWAY_REST_PORT/sessions" | jq -r '.sessionHandle'
+    "http://localhost:$SQL_GATEWAY_REST_PORT/sessions"
 }
 
 function configure_session() {
@@ -192,13 +194,18 @@ session_options="{\"table.catalog-store.kind\": \"file\",
                  \"kubernetes.container.image.ref\": \"${FLINK_IMAGE_NAME}\",
                  \"jobmanager.memory.process.size\": \"1088m\",
                  \"taskmanager.memory.process.size\": \"1000m\",
-                 \"kubernetes.jobmanager.cpu\": \"0.5\",
-                 \"kubernetes.taskmanager.cpu\": \"0.5\",
+                 \"kubernetes.jobmanager.cpu.amount\": \"0.5\",
+                 \"kubernetes.taskmanager.cpu.amount\": \"0.5\",
                  \"kubernetes.rest-service.exposed.type\": \"NodePort\",
                  \"s3.endpoint\": \"$S3_ENDPOINT\",
                  \"workflow-scheduler.type\": \"embedded\"}"
 
-session_handle=$(open_session "$session_options")
+session_response=$(open_session "$session_options")
+session_handle=$(echo "$session_response" | jq -r '.sessionHandle')
+if [ -z "$session_handle" ] || [ "$session_handle" == "null" ]; then
+  echo "Failed to open a session, response: $session_response"
+  exit 1
+fi
 echo "[INFO] Session Handle $session_handle"
 
 # prepare catalog & database

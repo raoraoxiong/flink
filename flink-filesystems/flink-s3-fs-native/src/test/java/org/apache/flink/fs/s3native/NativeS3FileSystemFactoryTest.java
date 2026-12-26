@@ -218,6 +218,29 @@ class NativeS3FileSystemFactoryTest {
                 .isEqualTo(256 * 1024);
     }
 
+    // --- Delete batching ---
+
+    @Test
+    void testDeleteBatchEnabledDefaultIsTrue() throws Exception {
+        assertThat(createFs(baseConfig()).isDeleteBatchEnabled()).isTrue();
+    }
+
+    @Test
+    void testDeleteBatchEnabledExplicitlyDisabled() throws Exception {
+        Configuration config = baseConfig();
+        config.set(NativeS3FileSystemFactory.DELETE_BATCH_ENABLED, false);
+        assertThat(createFs(config).isDeleteBatchEnabled()).isFalse();
+    }
+
+    @Test
+    void testDeleteBatchEnabledBucketOverridesGlobal() throws Exception {
+        // Global: true; bucket: false → bucket wins
+        Configuration config = baseConfig();
+        config.set(NativeS3FileSystemFactory.DELETE_BATCH_ENABLED, true);
+        config.setString("s3.bucket.test-bucket.delete.batch.enabled", "false");
+        assertThat(createFs(config).isDeleteBatchEnabled()).isFalse();
+    }
+
     // --- Max connections ---
 
     @Test
@@ -230,6 +253,20 @@ class NativeS3FileSystemFactoryTest {
         Configuration config = baseConfig();
         config.set(NativeS3FileSystemFactory.MAX_CONNECTIONS, 100);
         assertThat(createFs(config).getClientProvider().getMaxConnections()).isEqualTo(100);
+    }
+
+    @Test
+    void testUploadThreadsLeaveHalfOfTheClientConcurrencyToOtherRequests() throws Exception {
+        Configuration config = baseConfig();
+        config.set(NativeS3FileSystemFactory.MAX_CONNECTIONS, 10);
+        assertThat(createFs(config).getMaxUploadThreads()).isEqualTo(5);
+
+        config.set(NativeS3FileSystemFactory.MAX_CONNECTIONS, 1);
+        assertThat(createFs(config).getMaxUploadThreads()).isOne();
+
+        config.set(NativeS3FileSystemFactory.CRT_ENABLED, true);
+        config.set(NativeS3FileSystemFactory.CRT_MAX_CONCURRENCY, 64);
+        assertThat(createFs(config).getMaxUploadThreads()).isEqualTo(32);
     }
 
     @Test
@@ -414,6 +451,29 @@ class NativeS3FileSystemFactoryTest {
         Configuration config = baseConfig();
         config.set(NativeS3FileSystemFactory.RETRY_CIRCUIT_BREAKER_ENABLED, true);
         assertThat(createFs(config).getClientProvider().isRetryCircuitBreakerEnabled()).isTrue();
+    }
+
+    @Test
+    void testRetryModeDefault() throws Exception {
+        assertThat(createFs(baseConfig()).getClientProvider().getRetryMode())
+                .isEqualTo(NativeS3FileSystemFactory.RetryMode.STANDARD);
+    }
+
+    @Test
+    void testRetryModeExplicitlyConfigured() throws Exception {
+        Configuration config = baseConfig();
+        config.set(
+                NativeS3FileSystemFactory.RETRY_MODE, NativeS3FileSystemFactory.RetryMode.ADAPTIVE);
+        assertThat(createFs(config).getClientProvider().getRetryMode())
+                .isEqualTo(NativeS3FileSystemFactory.RetryMode.ADAPTIVE);
+    }
+
+    @Test
+    void testRetryModeIsReadFromTheLowerCaseValueOfAFlinkConfigFile() throws Exception {
+        Configuration config = baseConfig();
+        config.setString("s3.retry.mode", "adaptive");
+        assertThat(createFs(config).getClientProvider().getRetryMode())
+                .isEqualTo(NativeS3FileSystemFactory.RetryMode.ADAPTIVE);
     }
 
     // --- Timeouts ---
